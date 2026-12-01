@@ -432,7 +432,7 @@ assert.equal(run('selectedLanguages.size'),5,'Deselecting Hindi from All must pr
 assert.equal(quickLanguages[1].attributes['aria-pressed'],'false');
 assert.equal(ids.get('#languages').children[1].checked,false);
 assert.equal(ids.get('#languages').children[0].checked,true);
-assert.equal(languageStatus.textContent,'5 of 6 selected');assert.equal(allLanguages.attributes['aria-pressed'],'false');
+assert.equal(languageStatus.textContent,'5 of 6 selected');assert.equal(allLanguages.attributes['aria-pressed'],'mixed');
 function restoredQuickState(){
   const persisted=vm.createContext({document,console,Intl,URL,localStorage:{getItem:key=>stored.get(key)||null},restoredData:JSON.parse(run('JSON.stringify({titles,liveCatalog})'))});
   vm.runInContext(source,persisted);vm.runInContext('titles=restoredData.titles;liveCatalog=restoredData.liveCatalog;syncQuickFilters()',persisted);return persisted;
@@ -453,6 +453,29 @@ assert.equal(vm.runInContext('selectedLanguages.size',restoredQuick),6);assert.e
 assert.ok(quickLanguages.every(button=>button.attributes['aria-pressed']==='true'));assert.equal(platformStatus.textContent,'All 2 selected');
 assert.equal(badge.textContent,'All selected');assert.equal(badge.hidden,false);
 assert.equal(run('saved.has("motn:42")'),true,'Quick filters must not change saved titles');
+// A pressed master control must actually toggle: full -> none -> full,
+// and a mixed selection must choose all. Focus and saved data stay put.
+const panelWasOpen=panel.open;panel.open=true;
+allLanguages.focus();allLanguages.onclick();
+assert.equal(run('selectedLanguages.size'),0);
+assert.equal(allLanguages.attributes['aria-pressed'],'false');
+assert.equal(languageStatus.textContent,'None selected');
+assert.ok(quickLanguages.every(button=>button.attributes['aria-pressed']==='false'));
+assert.ok(ids.get('#languages').children.every(input=>input.checked===false));
+assert.equal(document.activeElement,allLanguages);
+assert.deepEqual(JSON.parse(stored.get('ottscout-languages')),[]);
+let restoredCleared=restoredQuickState();
+assert.equal(vm.runInContext('selectedLanguages.size',restoredCleared),0,'Clearing all languages must persist after reload');
+allLanguages.onclick();
+assert.equal(run('selectedLanguages.size'),6);
+assert.equal(allLanguages.attributes['aria-pressed'],'true');
+quickLanguages[0].onclick();
+assert.equal(allLanguages.attributes['aria-pressed'],'mixed');
+allLanguages.onclick();
+assert.equal(run('selectedLanguages.size'),6);
+assert.equal(allLanguages.attributes['aria-pressed'],'true');
+assert.equal(run('saved.has("motn:42")'),true);
+document.body.focus();panel.open=panelWasOpen;
 
 run(`
 const nativeNow=Date.now;Date.now=()=>Date.parse('2026-11-02T10:00:00Z');

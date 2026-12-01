@@ -553,7 +553,7 @@ function syncQuickFilters() {
   document.querySelectorAll('.quick-language').forEach(button=>button.setAttribute('aria-pressed',selectedLanguages.has(button.dataset.language)));
   for(const [kind,options,selected] of [['platform',[...available],selectedPlatforms],['language',languages,selectedLanguages]]){
     const count=options.filter(name=>selected.has(name)).length;
-    const all=$('#quick-'+kind+'-all');if(all)all.setAttribute('aria-pressed',options.length>0&&count===options.length);
+    const all=$('#quick-'+kind+'-all');if(all)all.setAttribute('aria-pressed',kind==='language'?(count===0?'false':count===options.length?'true':'mixed'):(options.length>0&&count===options.length));
     const status=$('#quick-'+kind+'-status');if(status)status.textContent=count===0?'None selected':count===options.length?`All ${options.length} selected`:`${count} of ${options.length} selected`;
   }
 }
@@ -567,7 +567,8 @@ function toggleQuickFilter(kind,name) {
 function selectAllQuickFilters(kind) {
   const selected=kind==='platforms'?selectedPlatforms:selectedLanguages;
   const options=kind==='platforms'?availablePlatforms():languages;
-  selected.clear();options.forEach(name=>selected.add(name));
+  const allSelected=kind==='languages' && options.length>0 && options.every(name=>selected.has(name));
+  selected.clear();if(!allSelected) options.forEach(name=>selected.add(name));
   persist('ottscout-'+kind,selected);visibleLimit=PAGE_SIZE;updateSelections();render();
 }
 function setupQuickFilters() {
