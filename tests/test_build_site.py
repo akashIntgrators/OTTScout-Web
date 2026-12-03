@@ -11,6 +11,43 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 class DiscoveryBuildTests(unittest.TestCase):
+    def test_provider_ratings_reach_title_language_and_weekly_pages(self):
+        now = 1796301000
+        valid = {'score':78,'scale':100,'source':'Movie of the Night','checkedAt':now-60}
+        values = [valid, {**valid,'score':0}, {**valid,'score':100}, None,
+                  {**valid,'score':'78'}, {**valid,'score':101}, {**valid,'scale':10},
+                  {**valid,'source':'IMDb'}, {**valid,'checkedAt':now+1},
+                  {**valid,'checkedAt':now-0.5}]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ('index.html','app.js','style.css','CNAME'):
+                (root/name).write_text('')
+            (root/'data').mkdir()
+            titles = [{'id':f'motn:{index}','title':f'Rating fixture {index}','type':'Movie',
+                       'year':2025,'weekly':True,'weeklyUpdatedAt':now-10,
+                       'weeklyPlatforms':['Netflix'],'providerRating':rating,
+                       'offers':[{'platform':'Netflix','type':'subscription','audio':['Hindi'],
+                                  'link':f'https://www.netflix.com/title/{index+1000}',
+                                  'availableSince':now-10}]} for index,rating in enumerate(values)]
+            (root/'data/catalog.json').write_text(json.dumps({'titles':titles,'updatedAt':'2026-12-03'}))
+            site = module.build(root,now)
+            for index,score in enumerate((78,0,100)):
+                page = (site/f'titles/{index}/index.html').read_text()
+                self.assertIn(f'Provider rating {score}/100',page)
+                self.assertIn(f'<span class="sr-only">Provider rating {score} out of 100</span>',page)
+                self.assertIn('Combined score from multiple online sources',page)
+                self.assertIn('Rating checked '+module.checked_date(now-60,now),page)
+                self.assertNotIn('aggregateRating',page)
+            for index in range(3,len(values)):
+                page = (site/f'titles/{index}/index.html').read_text()
+                self.assertNotIn('Provider rating',page)
+                self.assertIn(f'Rating fixture {index}',page)
+            for path in ('languages/hindi/index.html','this-week/index.html'):
+                page = (site/path).read_text()
+                for score in (78,0,100):
+                    self.assertEqual(page.count(f'Provider rating {score}/100'),1)
+                self.assertEqual(page.count('class="provider-rating"'),3)
+
     def test_long_title_lists_offer_skip_and_section_navigation(self):
         class PageElements(HTMLParser):
             def __init__(self, markup):

@@ -14,9 +14,11 @@ from urllib.request import Request, urlopen
 try:
     from scripts.official_listings import SERVICES as OFFICIAL_SERVICES, apply_official_listings
     from scripts.official_registry import load_records
+    from scripts.provider_ratings import provider_rating, validate_provider_rating
 except ModuleNotFoundError:
     from official_listings import SERVICES as OFFICIAL_SERVICES, apply_official_listings
     from official_registry import load_records
+    from provider_ratings import provider_rating, validate_provider_rating
 
 PLATFORMS = {
     'Netflix': ['netflix'], 'Prime Video': ['prime'], 'Sun NXT': ['sunnxt', 'sun nxt'],
@@ -199,6 +201,16 @@ def language_names(items, subtitle=False):
 def safe_url(value):
     return value if isinstance(value, str) and value.startswith('https://') else None
 
+def same_rating_identity(previous, current):
+    """Carry an omitted score only for the same title, never a reassigned ID."""
+    if previous.get('type') != current.get('type'):
+        return False
+    comparable = [(previous.get(key), current.get(key)) for key in ('imdbId', 'tmdbId')
+                  if previous.get(key) and current.get(key)]
+    if comparable:
+        return all(str(before) == str(after) for before, after in comparable)
+    return all(previous.get(key) == current.get(key) for key in ('title', 'year'))
+
 def normalize(show, mapping, now):
     if not isinstance(show, dict) or not show.get('id') or not isinstance(show.get('title'), str) or show.get('showType') not in ('movie', 'series'):
         raise SyncError('Invalid show record')
@@ -225,7 +237,7 @@ def normalize(show, mapping, now):
             'expiresOn': option.get('expiresOn'),
         })
     poster = show.get('imageSet', {}).get('verticalPoster', {})
-    return {'id': 'motn:' + str(show['id']), 'title': show['title'],
+    body = {'id': 'motn:' + str(show['id']), 'title': show['title'],
             'type': 'Movie' if show['showType'] == 'movie' else 'Series',
             'year': show.get('releaseYear') or show.get('firstAirYear'),
             'overview': show.get('overview', ''),
@@ -234,6 +246,10 @@ def normalize(show, mapping, now):
             'genres': [g['name'] for g in show.get('genres', []) if isinstance(g, dict) and isinstance(g.get('name'), str)],
             'poster': safe_url(poster.get('w480') or poster.get('w360')),
             'offers': sorted(offers, key=lambda x: (x['platform'], x['type'], x['link'] or ''))}
+    rating = provider_rating(show.get('rating'), now)
+    if rating is not None:
+        body['providerRating'] = rating
+    return body
 
 def save_show(db, show, mapping, now):
     body = normalize(show, mapping, now)
@@ -246,6 +262,14 @@ def save_show(db, show, mapping, now):
         body['originalLanguage'] = json.loads(old[0]).get('originalLanguage')
     if old:
         previous = json.loads(old[0])
+        # Some response variants omit optional metadata. Keep the last actual
+        # rating observation without advancing its checked time. An explicit
+        # null/invalid rating instead removes it, and identity edits cannot
+        # transfer a score to another title.
+        if 'rating' not in show and same_rating_identity(previous, body):
+            rating = validate_provider_rating(previous.get('providerRating'), now)
+            if rating is not None:
+                body['providerRating'] = rating
         for key in ('tmdbId', 'imdbId'):
             if not body.get(key): body[key] = previous.get(key)
     encoded = json.dumps(body, sort_keys=True, ensure_ascii=False)
@@ -814,6 +838,11 @@ def export_catalog(db, path, now):
     corrections=json.loads(correction_path.read_text()) if correction_path.exists() else []
     for raw, first_seen, last_checked in db.execute('SELECT body,first_seen,last_checked FROM titles ORDER BY id'):
         title = supplement_reported_audio(json.loads(raw),corrections,now)
+        rating = validate_provider_rating(title.get('providerRating'), now)
+        if rating is None:
+            title.pop('providerRating', None)
+        else:
+            title['providerRating'] = rating
         for correction in corrections:
             if title['title'].casefold()==correction['title'].casefold():
                 print('Reported title export: '+json.dumps({'title':title['title'],'offers':[{'platform':o['platform'],'audio':o['audio'],'availableSince':o.get('availableSince')} for o in title['offers']]}))

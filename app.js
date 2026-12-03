@@ -82,6 +82,13 @@ function element(tag, text, className) {
   if (className) node.className = className;
   return node;
 }
+function providerRatingFor(title, now = Date.now()/1000) {
+  const rating = title.providerRating;
+  if (!rating || rating.source !== 'Movie of the Night' || rating.scale !== 100
+      || !Number.isInteger(rating.score) || rating.score < 0 || rating.score > 100
+      || !Number.isSafeInteger(rating.checkedAt) || rating.checkedAt <= 0 || rating.checkedAt > now) return null;
+  return rating;
+}
 function secureURL(value) {
   try { const url = new URL(value); return url.protocol === 'https:' ? url.href : null; } catch { return null; }
 }
@@ -367,6 +374,14 @@ function cardFor(title) {
   body.append(heading);
   if (rental) body.append(element('span',rental,'rental-label'));
   body.append(element('p',(title.originalLanguage?formatLanguages([title.originalLanguage])+' original':'Original language unverified')+' · '+(Number.isInteger(title.year)?title.year:'Year unverified')+' · '+title.type,'card-meta'));
+  const rating = liveCatalog && providerRatingFor(title);
+  if (rating) {
+    const label = element('p', undefined, 'provider-rating');
+    const visible = element('span', `Provider rating ${rating.score}/100`);
+    visible.setAttribute('aria-hidden', 'true');
+    label.append(visible, element('span', `Provider rating ${rating.score} out of 100`, 'sr-only'));
+    body.append(label);
+  }
   const genres=(liveCatalog?title.tmdb?.genres:title.genres)||[];
   if(genres.length){const list=element('div',undefined,'card-genres');genres.filter(genre=>typeof genre==='string'&&genre!=='Unverified').slice(0,3).forEach(genre=>list.append(element('span',genre,'genre-chip')));if(list.children.length)body.append(list);}
   if(typeof title.overview==='string'&&title.overview.trim())body.append(element('p',title.overview.trim(),'card-overview'));
