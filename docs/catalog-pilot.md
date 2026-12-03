@@ -35,6 +35,10 @@ A malformed page never replaces valid data or advances its cursor. Valid NEW pag
 
 ## Local checks
 
+Provider ratings are retained from the `rating` field already included in ordinary Show responses. No extra requests, lookups or backfill calls are made for ratings, and all existing request caps stay unchanged. The public `providerRating` object records the integer score, fixed scale of 100, source `Movie of the Night`, and the time the score was received. Web, phone and TV label it **Provider rating**, a combined score from multiple online sources rather than an IMDb or TMDB score. Zero is valid on the provider's documented 0–100 scale; missing or invalid metadata has no rating label. An omitted field preserves a previously valid score only for the same title, with its original observation date; an explicit null/invalid field clears it. Correcting a title's identity clears its old rating.
+
+Older snapshots did not retain scores. Titles gain ratings gradually during normal imports or recovery of already-paid staged pages. There is no new ratings-only refresh schedule or promise of complete score coverage; absence of a score does not remove a title from search. Phone and TV installs need the updated app build to display the new optional feed field.
+
 - `npm run check`: browser code syntax.
 - `npm test`: collector failure, pagination, language, coverage, event, and request-budget tests; no paid/live calls.
 - `npm run dev`: local preview at http://127.0.0.1:5174, using the repository root (the actual Pages source).

@@ -18,6 +18,7 @@ try:
     from scripts.status_page import render_status
     from scripts.corrections_page import correction_link, render_corrections
     from scripts.catalogue_health import validated_latest_new_check
+    from scripts.provider_ratings import validate_provider_rating
 except ModuleNotFoundError:
     from site_features import apply_reports, valid_reports, netflix_id, schema_graph, json_script, language_label
     from editorial_guides import EDITORIAL_GUIDES
@@ -26,6 +27,7 @@ except ModuleNotFoundError:
     from status_page import render_status
     from corrections_page import correction_link, render_corrections
     from catalogue_health import validated_latest_new_check
+    from provider_ratings import validate_provider_rating
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = 'https://ottscout.techiwithhelmet.com'
@@ -107,6 +109,22 @@ def weekly_offer_date(title, offer, now):
 
 def original_label(value):
     return language_label(value)
+
+def rating_label(title, now):
+    rating = validate_provider_rating(title.get('providerRating'), now)
+    if rating is None:
+        return ''
+    score = rating['score']
+    return (f'<span class="provider-rating"><span aria-hidden="true">Provider rating {score}/100</span>'
+            f'<span class="sr-only">Provider rating {score} out of 100</span></span>')
+
+def rating_details(title, now):
+    rating = validate_provider_rating(title.get('providerRating'), now)
+    if rating is None:
+        return ''
+    return ('<p>' + rating_label(title, now) + '</p><p class="rating-source">Combined score from multiple online sources, supplied by '
+            '<a href="https://www.movieofthenight.com/about/api">Movie of the Night</a>. Rating checked '
+            + checked_date(rating['checkedAt'], now) + ' (IST).</p>')
 
 def title_path(title):
     return '/titles/' + quote(title['id'][5:], safe='') + '/'
@@ -273,7 +291,7 @@ def build(root=ROOT, now=None):
 <meta property="og:image" content="{BASE}/assets/ottscout-social.png?v=brand14"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="OTTScout — Find it. Save it. Watch it.">
 <meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="{BASE}/assets/ottscout-social.png?v=brand14"><meta name="twitter:image:alt" content="OTTScout — Find it. Save it. Watch it.">
 <link rel="icon" href="/favicon.ico?v=brand14" type="image/x-icon"><link rel="icon" href="/assets/ottscout-icon.svg?v=brand14" type="image/svg+xml"><link rel="icon" href="/assets/ottscout-icon.png?v=brand14" type="image/png"><link rel="apple-touch-icon" href="/assets/ottscout-touch-icon.png?v=brand14"><meta name="apple-mobile-web-app-title" content="OTTScout">
-{structured}{theme_script}<link rel="stylesheet" href="/style.css?v=streaming-guides1"></head><body>
+{structured}{theme_script}<link rel="stylesheet" href="/style.css?v=ratings1"></head><body>
 <a class="skip-link" href="#main">Skip to main content</a>
 <header class="site-header"><a class="brand" href="/" aria-label="OTTScout home"><img class="brand-mark" src="/assets/ottscout-mark.svg?v=brand14" width="36" height="36" alt="">OTT<span>Scout</span></a><span class="region">Streaming in India</span><button class="theme-toggle" type="button" aria-label="Switch to light mode"><span class="sun-icon" aria-hidden="true">☼</span><span class="moon-icon" aria-hidden="true">◐</span></button></header>
 <nav class="seo-nav seo-navigation" aria-label="Browse streaming">{page_navigation}</nav><main id="main" class="{page_class}" tabindex="-1">
@@ -332,7 +350,7 @@ def build(root=ROOT, now=None):
                 audio = [l for l in LANGUAGES if any(l in o['audio'] for o in offers)]
                 providers = ', '.join(dict.fromkeys(o['platform'] for o in offers))
                 addition = f' · Added {checked_date(max(weekly_offer_date(t, o, now) for o in offers), now)} · Premiere unverified' if weekly else ''
-                result.append(f'<li><a href="{title_path(t)}">{escape(t["title"])}</a> <span>· {escape(" · ".join(audio) or "Audio languages unverified")}</span><small>{escape(t["type"])} · {escape(providers)}{escape(addition)}</small></li>')
+                result.append(f'<li><a href="{title_path(t)}">{escape(t["title"])}</a> <span>· {escape(" · ".join(audio) or "Audio languages unverified")}</span><small>{escape(t["type"])} · {escape(providers)}{escape(addition)}</small>{rating_label(t, now)}</li>')
             return '<ul class="seo-list">' + ''.join(result) + '</ul>' if result else '<p>No matching titles in this snapshot. <a href="/">Explore the dashboard</a>.</p>'
         def language_cards(items, language):
             # Keep every matching title in the static page while giving keyboard
@@ -418,7 +436,7 @@ def build(root=ROOT, now=None):
             providers = ', '.join(dict.fromkeys(o['platform'] for o in title_offers))
             description = f'Where to watch {display} in India. Check offers on {providers}.' if providers else f'OTTScout catalogue record for {display}. Viewing offers for the tracked audio languages are currently unavailable.'
             offer_content = '<ul class="seo-offers">' + ''.join(rows) + '</ul>' if rows else '<p>The current snapshot has no matching viewing offers for the six languages we track. <a href="/">Search the wider catalogue</a>.</p>'
-            page(title_path(t), f'{display} — where to watch in India', description, f'<p>{escape(str(t.get("year") or "Year unverified"))} · {escape(t["type"])}</p><p>Original language: {escape(original_label(t.get("originalLanguage")))}</p>'+freshness+'<h2>Where to watch</h2>'+offer_content+genres+report_link+note,work=t,indexable=has_actionable_offer)
+            page(title_path(t), f'{display} — where to watch in India', description, f'<p>{escape(str(t.get("year") or "Year unverified"))} · {escape(t["type"])}</p><p>Original language: {escape(original_label(t.get("originalLanguage")))}</p>'+rating_details(t, now)+freshness+'<h2>Where to watch</h2>'+offer_content+genres+report_link+note,work=t,indexable=has_actionable_offer)
     else:
         # Validation builds have no provider snapshot. Never invent indexable listings.
         print('No public catalogue snapshot; discovery pages will be generated during catalogue deployment.')

@@ -172,6 +172,8 @@ input[type="checkbox"] { width:17px; height:17px; margin:0; flex:none; accent-co
 .card-title { padding-right:28px; font-size:1.1875rem; font-weight:700; line-height:1.2; overflow-wrap:anywhere; }
 .card-title a:hover { text-decoration:underline; }
 .card-meta { margin-top:4px; color:var(--muted); font-size:0.875rem; line-height:1.4; }
+.provider-rating { margin-top:4px; color:var(--text); font-size:0.875rem; line-height:1.45; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.rating-source { margin-top:6px; color:var(--muted); font-size:0.875rem; line-height:1.5; }
 .card-overview { margin-top:7px; font-size:0.875rem; line-height:1.4; }
 .card-genres { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
 .genre-chip { padding:1px 5px; border-radius:3px; background:var(--raised); color:var(--text); font-size:0.75rem; line-height:1.5; }

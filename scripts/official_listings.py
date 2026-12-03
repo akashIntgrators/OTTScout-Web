@@ -288,7 +288,7 @@ def apply_official_listings(catalog, records, now):
             title['lastCheckedAt']=row['verifiedAt']
             title.update(current_identity)
             if not identity_unchanged:
-                for key in ('tmdb','tmdbId','imdbId','tmdbMatchStatus','providerOriginalLanguage','providerOriginalLanguageSource','originalLanguageSource'):
+                for key in ('tmdb','tmdbId','imdbId','tmdbMatchStatus','providerOriginalLanguage','providerOriginalLanguageSource','originalLanguageSource','providerRating'):
                     title.pop(key,None)
                 title.update({'originalLanguage':None,'poster':None,'overview':'','genres':[]})
         # Preserve independent TMDB enrichment when a provider arrives without it.
