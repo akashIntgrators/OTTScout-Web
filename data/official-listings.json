@@ -127,5 +127,32 @@
     "audioEvidenceURL": "https://www.netflix.com/in/title/82193859",
     "originalLanguage": "Telugu",
     "originalLanguageEvidenceURL": "https://www.netflix.com/in/title/82193859"
+  },
+  {
+    "id": "motn:official-netflix-82685003",
+    "platform": "Netflix",
+    "platformTitleId": "82685003",
+    "title": "Scene",
+    "type": "Movie",
+    "year": 2026,
+    "sourceURL": "https://www.netflix.com/in/title/82685003",
+    "releaseDate": "2026-12-04",
+    "releaseEvidenceURL": "https://www.youtube.com/watch?v=1Zydh3CSMYA",
+    "verifiedAt": 1796406594,
+    "expiresAt": 1798998594,
+    "access": {
+      "type": "subscription",
+      "evidenceURL": "https://www.netflix.com/in/title/82685003"
+    },
+    "audio": [
+      "Hindi",
+      "Kannada",
+      "Malayalam",
+      "Tamil",
+      "Telugu"
+    ],
+    "audioEvidenceURL": "https://www.netflix.com/in/title/82685003",
+    "originalLanguage": "Tamil",
+    "originalLanguageEvidenceURL": "https://www.netflix.com/in/title/82685003"
   }
 ]
