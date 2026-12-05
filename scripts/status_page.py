@@ -31,8 +31,16 @@ def render_status(root):
     evaluated = evaluated if type(evaluated) is int and evaluated > 0 else 0
     feed = value.get('newFeed') if isinstance(value.get('newFeed'), dict) else {}
     newest = feed.get('latestNewCheck') if isinstance(feed.get('latestNewCheck'), dict) else {}
+    recent = feed.get('recentScan') if isinstance(feed.get('recentScan'), dict) else {}
+    completed_recent = recent.get('lastCompleted') if isinstance(recent.get('lastCompleted'), dict) else {}
     heartbeat = value.get('heartbeat') if isinstance(value.get('heartbeat'), dict) else {}
     budget = value.get('requestBudget') if isinstance(value.get('requestBudget'), dict) else {}
+    schedule = value.get('checkSchedule') if isinstance(value.get('checkSchedule'), dict) else {}
+    collector = value.get('collector') if isinstance(value.get('collector'), dict) else {}
+    attempt = collector.get('latestAttempt') if isinstance(collector.get('latestAttempt'), dict) else {}
+    interval = schedule.get('intervalSeconds')
+    cadence = str(interval // 3600) + ' hours' if type(interval) is int and interval in (21600, 43200, 86400) else 'Not confirmed'
+    attempt_status = {'success':'Succeeded', 'limited':'Limited by request budget', 'failed':'Failed'}.get(attempt.get('status'), 'Not confirmed')
     discovery = value.get('officialDiscovery') if isinstance(value.get('officialDiscovery'), dict) else {}
     causes = value.get('causes') if isinstance(value.get('causes'), list) else []
     source_items = discovery.get('sources', [])
@@ -61,15 +69,21 @@ def render_status(root):
         '<p>Report checked: <time>' + escape(_date(evaluated)) + '</time>. This page uses India time.</p></section>'
         '<dl class="status-facts"><dt>New-release feed complete through</dt><dd>' + escape(_date(feed.get('completedThrough'))) + '</dd>'
         '<dt>Newest-first page checked</dt><dd>' + escape(_date(newest.get('checkedAt'))) + '</dd>'
+        '<dt>Recent release window covered through</dt><dd>' + escape(_date(completed_recent.get('to'))) + '</dd>'
+        '<dt>Current affordable check interval</dt><dd>' + escape(cadence) + '</dd>'
+        '<dt>Next new-release check due</dt><dd>' + escape(_date(schedule.get('nextCheckDueAt'))) + '</dd>'
         '<dt>Latest validated release-page progress</dt><dd>' + escape(_date(feed.get('lastProgressAt'))) + '</dd>'
-        '<dt>Latest collector run</dt><dd>' + escape(_date(heartbeat.get('lastRunAt'))) + '</dd>'
+        '<dt>Latest provider collection attempt</dt><dd>' + escape(_date(attempt.get('at'))) + ' · ' + escape(attempt_status) + '</dd>'
+        '<dt>Latest collector workflow</dt><dd>' + escape(_date(heartbeat.get('lastRunAt'))) + '</dd>'
         '<dt>Streaming requests used this UTC month</dt><dd>' + escape(str(budget.get('requestsUsed', 'Unconfirmed'))) + ' / '
         + escape(str(budget.get('monthlyLimit', '400'))) + '</dd></dl>'
         '<h2>What needs attention</h2>' + ('<ul>' + issues + '</ul>' if issues else '<p>No freshness incident is recorded in this report.</p>')
         + '<p><a href="https://github.com/akashIntgrators/OTTScout-Web/issues">Open update alerts on GitHub</a> · <a href="/data/catalogue-health.json">Read the status data</a></p>'
         '<p>Missing a movie or found incorrect details? <a href="/corrections/">Send a catalogue correction for review</a>.</p>'
         '<h2>Automatic official-source checks</h2>' + ('<ul>' + ''.join(sources) + '</ul>' if sources else '<p>Official-source checks have not been confirmed.</p>')
-        + '<h2>How to read this status</h2><p>A completed job does not prove that every movie has been collected. Newest-first checks prioritise a recent page of additions; older pages continue from their saved position when the budget permits. The complete-through time advances only when the entire chronological window is finished.</p>'
+        + '<h2>How to read this status</h2><p>A completed job does not prove that every movie has been collected. Newest-first checks prioritise recent additions; older pages continue from their saved position when the budget permits. The complete-through time advances only when the entire chronological window is finished.</p>'
+        '<p>The preferred check interval is six hours. The protected monthly budget can reduce this to twelve or twenty-four hours. Checks use fixed UTC slots, with one hour of scheduling grace after the next due time. Republishing the website or running the monitor does not count as a new provider check.</p>'
+        '<p>Recent-window coverage is confirmed only by finishing its saved pages or reaching changes already covered by the complete chronological feed. An unfinished or expired recent query remains a recorded gap. This does not certify that the provider lists every OTT release.</p>'
         '<p>SonyLIV website scraping is paused until permission is obtained. Netflix automatic discovery remains blocked. Reviewed corrections are a separate path and never become public catalogue facts merely because someone submits a report.</p>'
         '<p>Missing language, original-language or availability evidence stays unverified. Coverage remains partial; unsupported sources and gaps are recorded rather than labelled as checked.</p>'
         '<p>Fresh releases take priority over older imports. Every streaming request, including a failed attempt, shares the enforced monthly and per-run limits. Official website checks and this status page make no streaming-provider or TMDB API calls.</p>'

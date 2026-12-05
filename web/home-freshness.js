@@ -28,7 +28,7 @@
       }
       if (report.status === 'normal') {
         notice.hidden = true;
-      } else if (causes.some(cause => ['new_feed_stale', 'new_feed_pending_old'].includes(cause.code))) {
+      } else if (causes.some(cause => ['release_check_missed', 'new_feed_stale', 'new_feed_pending_old', 'recent_scan_expired_window'].includes(cause.code))) {
         show('New-release updates are delayed. Check availability with the streaming service.');
       } else {
         show('Some catalogue checks need attention. Check availability with the streaming service.');

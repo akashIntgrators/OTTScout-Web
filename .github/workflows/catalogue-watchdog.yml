@@ -1,7 +1,7 @@
 name: Monitor OTTScout release freshness
 on:
   schedule:
-    - cron: '10 2,8,14,20 * * *'
+    - cron: '43 * * * *'
   workflow_dispatch:
   workflow_run:
     workflows: ['OTTScout catalog pilot']
@@ -16,11 +16,19 @@ concurrency:
   # Same group as the collector: publication and issue reconciliation are serial.
   group: ottscout-catalog-pilot
   cancel-in-progress: false
+  queue: max
 jobs:
   monitor:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    # Dispatch only the existing collector. No persistent token or movie key.
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -46,7 +54,14 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p reports
-          gh run list --repo "$ALERT_REPO" --workflow catalog-pilot.yml --branch main --limit 20 --json databaseId,status,conclusion,createdAt,updatedAt,url > reports/catalog-workflow-runs.json
+          gh run list --repo "$ALERT_REPO" --workflow catalog-pilot.yml --branch main --limit 100 --json databaseId,status,conclusion,createdAt,updatedAt,url,displayTitle,event > reports/catalog-workflow-runs.json
+      - name: Recover one missed collector period
+        id: schedule_recovery
+        if: always() && github.event_name != 'workflow_run' && steps.snapshot.outcome == 'success' && steps.heartbeat.outcome == 'success'
+        continue-on-error: true
+        env:
+          RECOVERY_EVENT: ${{ github.event_name }}
+        run: python scripts/schedule_recovery.py dispatch --repo "$ALERT_REPO" --event "$RECOVERY_EVENT" --execute
       - name: Evaluate missed runs, delayed pages and unavailable sources
         id: health
         if: always()
@@ -108,7 +123,9 @@ jobs:
         if: always()
         with:
           name: catalogue-monitor-${{ github.run_id }}-${{ github.run_attempt }}
-          path: reports/catalogue-health.json
+          path: |
+            reports/catalogue-health.json
+            reports/schedule-recovery.json
           if-no-files-found: warn
           retention-days: 35
       - name: Make critical lag visible in workflow notifications

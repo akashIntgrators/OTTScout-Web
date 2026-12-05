@@ -51,6 +51,14 @@ test('a stalled request times out and leaves the update status unconfirmed', asy
   assert.match(result.message.textContent, /can’t confirm/);
 });
 
+test('missed scheduled release checks and expired windows show the release-delay notice', async () => {
+  for (const code of ['release_check_missed', 'recent_scan_expired_window']) {
+    const result = await render({...base, status: 'warning', causes: [{code, severity: 'warning'}]});
+    assert.equal(result.notice.hidden, false);
+    assert.match(result.message.textContent, /New-release updates are delayed/);
+  }
+});
+
 test('other warning does not falsely claim new releases are delayed', async () => {
   const {notice, message} = await render({...base, status: 'warning', causes: [{code: 'request_budget_low', severity: 'warning'}]});
   assert.equal(notice.hidden, false);
