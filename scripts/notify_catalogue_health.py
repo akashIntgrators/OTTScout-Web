@@ -8,9 +8,11 @@ import re
 import subprocess
 import time
 try:
-    from scripts.catalogue_health import iso, timestamp, workflow_url, write_json
+    from scripts.catalogue_health import iso, new_check_interval_seconds, timestamp, validated_latest_new_check, workflow_url, write_json
+    from scripts.schedule_policy import release_check_schedule
 except ModuleNotFoundError:
-    from catalogue_health import iso, timestamp, workflow_url, write_json
+    from catalogue_health import iso, new_check_interval_seconds, timestamp, validated_latest_new_check, workflow_url, write_json
+    from schedule_policy import release_check_schedule
 
 TITLE = 'OTTScout release updates need attention'
 MARKER = '<!-- ottscout-catalogue-health:v1 -->'
@@ -64,6 +66,24 @@ def validate_health(report, now):
                 or not isinstance(new_feed, dict) or timestamp(new_feed.get('completedThrough')) is None
                 or not isinstance(heartbeat, dict) or timestamp(heartbeat.get('lastRunAt')) is None):
             raise NotificationError('Recovery evidence is incomplete; no issue was changed.')
+        schedule = report.get('checkSchedule')
+        if schedule is not None:
+            if not isinstance(schedule, dict) or schedule.get('state') != 'current':
+                raise NotificationError('Release-check recovery is unconfirmed; no issue was changed.')
+            complete = timestamp(new_feed.get('completedThrough'))
+            head = validated_latest_new_check(new_feed.get('latestNewCheck'), evaluated)
+            if ((new_feed.get('latestNewCheck') is not None and head is None)
+                    or schedule.get('intervalSeconds') != new_check_interval_seconds(report.get('requestBudget'))):
+                raise NotificationError('Release-check recovery is unconfirmed; no issue was changed.')
+            observed = max([complete] + ([timestamp(head['checkedAt'])] if head else []))
+            try:
+                policy = release_check_schedule(observed, now, schedule.get('intervalSeconds'))
+            except ValueError as exc:
+                raise NotificationError('Release-check recovery is unconfirmed; no issue was changed.') from exc
+            if (timestamp(schedule.get('lastSuccessfulCheckAt')) != observed or observed > evaluated
+                    or timestamp(schedule.get('nextCheckDueAt')) != policy['dueAt']
+                    or timestamp(schedule.get('alertAfter')) != policy['alertAfter'] or policy['state'] == 'overdue'):
+                raise NotificationError('Release-check recovery is unconfirmed; no issue was changed.')
     return report
 
 
@@ -153,6 +173,15 @@ def issue_body(report, incident, now, mention=None, workflow=None, recovered=Fal
     new_feed = report.get('newFeed', {})
     completed = timestamp(new_feed.get('completedThrough')) if isinstance(new_feed, dict) else None
     lines += ['New-release feed complete through: ' + (iso(completed) or 'not confirmed') + '.']
+    schedule = report.get('checkSchedule')
+    if isinstance(schedule, dict):
+        checked = timestamp(schedule.get('lastSuccessfulCheckAt'))
+        due = timestamp(schedule.get('nextCheckDueAt'))
+        interval = schedule.get('intervalSeconds')
+        if type(interval) is int and interval in (21600, 43200, 86400):
+            lines += ['Current affordable release-check interval: ' + str(interval // 3600) + ' hours.',
+                      'Latest successful release check: ' + (iso(checked) or 'not confirmed') + '.',
+                      'Next release check due: ' + (iso(due) or 'not confirmed') + '.']
     budget = report.get('requestBudget', {})
     if isinstance(budget, dict) and all(type(budget.get(k)) is int and budget[k] >= 0 for k in ('requestsUsed', 'monthlyLimit', 'requestsRemaining')):
         lines += ['Streaming requests: ' + str(budget['requestsUsed']) + '/' + str(budget['monthlyLimit']) + '; ' + str(budget['requestsRemaining']) + ' remaining.']

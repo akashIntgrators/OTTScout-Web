@@ -1,8 +1,9 @@
 name: OTTScout catalog pilot
+run-name: ${{ inputs.recovery_slot && format('OTTScout recovery {0}', inputs.recovery_slot) || 'OTTScout catalog pilot' }}
 on:
   schedule:
-    # UTC; midnight, 6 AM, noon and 6 PM IST. GitHub may delay runs.
-    - cron: '30 0,6,12,18 * * *'
+    # UTC slots, away from the busiest minutes. GitHub may delay/drop cron events.
+    - cron: '17 0,6,12,18 * * *'
   workflow_dispatch:
     inputs:
       initialize:
@@ -30,6 +31,10 @@ on:
         description: 'Publish validated catalogue and freshness status'
         type: boolean
         default: false
+      recovery_slot:
+        description: 'Internal recovery period (UTC ISO); rechecked against the restored ledger'
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -39,6 +44,7 @@ permissions:
 concurrency:
   group: ottscout-catalog-pilot
   cancel-in-progress: false
+  queue: max
 jobs:
   sync:
     if: github.ref == 'refs/heads/main'
@@ -82,18 +88,34 @@ jobs:
           INITIALIZE: ${{ inputs.initialize }}
           METADATA_ONLY: ${{ inputs.metadata_only }}
           OFFLINE_ONLY: ${{ inputs.offline_only }}
+          COLLECTOR_EVENT: ${{ github.event_name }}
+          RECOVERY_SLOT: ${{ inputs.recovery_slot }}
         shell: bash
         run: |
           args=()
           if [[ "$INITIALIZE" == 'true' ]]; then args+=(--initialize); fi
           if [[ "$METADATA_ONLY" == 'true' || "$OFFLINE_ONLY" == 'true' ]]; then
             python scripts/catalog_sync.py --export-cached
+          elif [[ "$COLLECTOR_EVENT" == 'schedule' || -n "$RECOVERY_SLOT" ]]; then
+            # Queued cron and recovery runs must not spend a second allowance
+            # after another collector has already attempted this UTC period.
+            status=0
+            python scripts/schedule_recovery.py receiver --event "$COLLECTOR_EVENT" --slot "$RECOVERY_SLOT" --report reports/schedule-receiver.json || status=$?
+            if [[ "$status" == '0' ]]; then
+              python scripts/catalog_sync.py --allow-cached-on-limit "${args[@]}"
+            elif [[ "$status" == '3' ]]; then
+              printf 'online=false\n' >> "${GITHUB_OUTPUT:-/dev/null}"
+              python scripts/catalog_sync.py --export-cached
+            else
+              printf 'state_valid=false\n' >> "${GITHUB_OUTPUT:-/dev/null}"
+              exit "$status"
+            fi
           else
             python scripts/catalog_sync.py --allow-cached-on-limit "${args[@]}"
           fi
       - name: Recover validated pages after a later collection failure
         id: recovery
-        if: always() && steps.checker.outcome == 'failure'
+        if: always() && steps.checker.outcome == 'failure' && steps.checker.outputs.state_valid != 'false'
         continue-on-error: true
         run: python scripts/catalog_sync.py --export-cached
       - name: Decide whether optional metadata may use this run
@@ -101,6 +123,7 @@ jobs:
         env:
           METADATA_ONLY: ${{ inputs.metadata_only }}
           OFFLINE_ONLY: ${{ inputs.offline_only }}
+          COLLECTION_ALLOWED: ${{ steps.checker.outputs.online }}
         run: |
           python - <<'PYCODE' >> "$GITHUB_OUTPUT"
           import json, os
@@ -109,7 +132,7 @@ jobs:
           report = json.loads(path.read_text()) if path.exists() else {}
           budget = report.get('requestBudget', {})
           pending = report.get('pendingChangeQueries', {}).get('new')
-          allowed = os.environ.get('OFFLINE_ONLY') != 'true' and (os.environ.get('METADATA_ONLY') == 'true' or (not budget.get('conservationMode', True) and not pending))
+          allowed = os.environ.get('COLLECTION_ALLOWED') != 'false' and os.environ.get('OFFLINE_ONLY') != 'true' and (os.environ.get('METADATA_ONLY') == 'true' or (not budget.get('conservationMode', True) and not pending))
           print('allowed=' + str(bool(allowed)).lower())
           PYCODE
       - name: Enrich metadata after protecting new-release work
@@ -168,7 +191,7 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p reports
-          gh run list --repo "$ALERT_REPO" --workflow catalog-pilot.yml --branch main --limit 20 --json databaseId,status,conclusion,createdAt,updatedAt,url > reports/catalog-workflow-runs.json
+          gh run list --repo "$ALERT_REPO" --workflow catalog-pilot.yml --branch main --limit 100 --json databaseId,status,conclusion,createdAt,updatedAt,url,displayTitle,event > reports/catalog-workflow-runs.json
       - name: Evaluate actual freshness and gaps
         id: health
         if: always()
@@ -245,7 +268,7 @@ jobs:
           print('valid=' + str(valid).lower())
           PYCODE
       - name: Preserve ledger, pagination, sources and alerts
-        if: always() && steps.ledger.outputs.valid == 'true'
+        if: always() && steps.ledger.outputs.valid == 'true' && steps.checker.outputs.state_valid != 'false'
         uses: actions/cache/save@v4
         with:
           path: .state

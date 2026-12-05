@@ -55,6 +55,44 @@ class Issues:
 
 
 class HealthNotificationTests(unittest.TestCase):
+    def test_alert_shows_safe_release_check_deadline_and_affordable_cadence(self):
+        value = report('warning', ['release_check_missed'])
+        value['checkSchedule'] = {'intervalSeconds':21600, 'lastSuccessfulCheckAt':notify.iso(NOW - 7 * 3600),
+                                  'nextCheckDueAt':notify.iso(NOW - 3600), 'state':'overdue'}
+        api = Issues(); state, _ = notify.reconcile_health(value, None, api, REPO, NOW)
+        body = api.rows[state['incident']['number']]['body']
+        self.assertIn('release_check_missed', body)
+        self.assertIn('Current affordable release-check interval: 6 hours.', body)
+        self.assertIn('Latest successful release check: ' + notify.iso(NOW - 7 * 3600), body)
+        self.assertIn('Next release check due: ' + notify.iso(NOW - 3600), body)
+        self.assertNotIn('SECRET', body)
+        value['checkSchedule'].update(intervalSeconds='SECRET', nextCheckDueAt='SECRET')
+        body = notify.issue_body(value, state['incident'], NOW)
+        self.assertNotIn('SECRET', body)
+
+    def test_overdue_or_mismatched_check_schedule_cannot_close_an_incident(self):
+        checked = notify.timestamp('2026-11-20T08:13:00Z')
+        evaluated = notify.timestamp('2026-11-20T13:16:00Z')
+        api = Issues(); state, _ = notify.reconcile_health(report('critical', now=checked), None, api, REPO, checked)
+        valid = report('normal', now=evaluated)
+        valid['newFeed']['completedThrough'] = notify.iso(checked)
+        valid['checkSchedule'] = {'intervalSeconds':21600, 'lastSuccessfulCheckAt':notify.iso(checked),
+                                  'nextCheckDueAt':'2026-11-20T12:17:00Z', 'alertAfter':'2026-11-20T13:17:00Z', 'state':'current'}
+        for patch in [{'state':'overdue'}, {'intervalSeconds':86400}, {'lastSuccessfulCheckAt':notify.iso(evaluated)},
+                      {'nextCheckDueAt':notify.iso(evaluated)}, {'alertAfter':None}]:
+            with self.subTest(patch=patch):
+                bad = deepcopy(valid); bad['checkSchedule'].update(patch)
+                before = deepcopy(api.mutations); api.reads.clear()
+                with self.assertRaises(notify.NotificationError):
+                    notify.reconcile_health(bad, state, api, REPO, evaluated)
+                self.assertEqual(api.mutations, before); self.assertEqual(api.reads, [])
+        # A saved green monitor report cannot close an issue after its provider
+        # deadline passes, even while the report itself is under twelve hours old.
+        with self.assertRaises(notify.NotificationError):
+            notify.reconcile_health(valid, state, api, REPO, notify.timestamp('2026-11-20T13:17:01Z'))
+        _, action = notify.reconcile_health(valid, state, api, REPO, evaluated)
+        self.assertEqual(action, 'recovered')
+
     def test_incident_explains_only_allowlisted_sony_region_diagnostics(self):
         value=report('critical', ['official_source_unknown:sony-series'])
         value['officialDiscovery']['sources'][0].update(status='error',regionEvidence='not-exact-india')

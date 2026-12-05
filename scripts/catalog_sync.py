@@ -42,6 +42,11 @@ CONSERVATION_CATCHUP_REQUESTS_PER_DAY = 6
 CONSERVATION_EMERGENCY_RESERVE = 2
 LATEST_NEW_ATTEMPT_KEY = 'latest_new_attempt_v1'
 LATEST_NEW_CHECK_KEY = 'latest_new_check_v1'
+RECENT_NEW_SCAN_KEY = 'recent_new_scan_v1'
+RECENT_NEW_SEED_KEY = 'recent_new_seed_v1'
+RECENT_NEW_COMPLETE_KEY = 'recent_new_complete_v1'
+RECENT_NEW_EXPIRED_KEY = 'recent_new_expired_v1'
+RECENT_NEW_CONTINUATION_PAGES = 2
 OFFICIAL_LISTINGS_PATH = Path(__file__).resolve().parents[1] / 'data/official-listings.json'
 
 class SyncError(Exception):
@@ -124,8 +129,9 @@ def request_budget(db, now, monthly_limit=MONTHLY_REQUEST_CAP):
                           and 0 < attempted['at'] <= now and attempted['at']//interval == now//interval)
     future_head_slots = DAY//interval - (now % DAY)//interval - 1 if conserving and current_head_known else 0
     reserved_heads = min(available, future_head_slots)
-    backlog = bool(get_meta(db, 'change_window_v2:new'))
+    backlog = any(bool(get_meta(db, key)) for key in ('change_window_v2:new', RECENT_NEW_SCAN_KEY, RECENT_NEW_SEED_KEY))
     return {'monthlyLimit': limit, 'requestsUsed': used, 'requestsRemaining': remaining,
+            'evaluatedAt': now, 'newCheckIntervalSeconds': interval if conserving else 6*3600,
             'freshnessReserve': reserve, 'backfillAvailable': 0 if backlog else max(0, remaining-reserve),
             'headroom': BACKFILL_HEADROOM, 'maintenanceRequestsPerDay': MAINTENANCE_REQUESTS_PER_DAY,
             'conservationMode': conserving, 'newFeedDailyLimit': daily_limit if conserving else None,
@@ -299,7 +305,9 @@ class Client:
             raise BudgetReached('Quota conservation: maintenance and older imports deferred')
         if fresh_request and budget['conservationMode'] and budget['newFeedRequestsRemainingToday'] <= 0:
             raise BudgetReached('Quota conservation: protected future allowance or daily limit reached; resume next UTC day')
-        if (endpoint == '/changes' and fresh_request and (params or {}).get('order_direction') != 'desc'
+        head_request = (endpoint == '/changes' and fresh_request and request_checkpoint is not None
+                        and request_checkpoint[0] == LATEST_NEW_ATTEMPT_KEY)
+        if (endpoint == '/changes' and fresh_request and not head_request
                 and budget['conservationMode'] and budget['newBacklogRequestsAvailableToday'] <= 0):
             raise BudgetReached('Quota conservation: remaining requests reserved for later newest-first checks today')
         # Count and commit before sending, including network failures and malformed responses.
@@ -550,6 +558,215 @@ def latest_new_due(db, now, monthly_limit=MONTHLY_REQUEST_CAP):
     return previous is None or previous//interval < now//interval
 
 
+def _validated_recent_scan(state, now):
+    if not isinstance(state, dict):
+        raise SyncError('Invalid recent-release continuation checkpoint')
+    start, end, checked = (state.get(key) for key in ('from', 'to', 'checkedAt'))
+    pages, events = state.get('pages'), state.get('events')
+    oldest, newest = state.get('oldestEventAt'), state.get('newestEventAt')
+    mapping, cursor, seen = state.get('mapping'), state.get('cursor'), state.get('seen')
+    if (not all(type(value) is int for value in (start, end, checked, pages, events))
+            or not 0 < start < end <= checked <= now or end-start != 2*DAY
+            or not 1 <= pages <= 1000 or not 0 <= events <= pages*25
+            or not isinstance(state.get('hasMore'), bool)
+            or not isinstance(mapping, dict) or not mapping
+            or any(key not in PLATFORMS or not isinstance(value, str) or not value for key, value in mapping.items())
+            or not isinstance(seen, list) or len(seen) > 1000
+            or any(not isinstance(value, str) or not value for value in seen) or len(set(seen)) != len(seen)
+            or (state['hasMore'] and (not isinstance(cursor, str) or not cursor or cursor not in seen))
+            or (not state['hasMore'] and cursor is not None)
+            or (events == 0 and (oldest is not None or newest is not None))
+            or (events > 0 and (type(oldest) is not int or type(newest) is not int or not start <= oldest <= newest <= end))):
+        raise SyncError('Invalid recent-release continuation checkpoint')
+    basis, history = state.get('completionBasis'), state.get('historyCompletedThrough')
+    if ('completionBasis' in state and
+            not ((basis == 'last-page' and not state['hasMore'] and history is None)
+                 or (basis == 'history-overlap' and state['hasMore'] and events > 0
+                     and type(history) is int and oldest <= history <= end))):
+        raise SyncError('Invalid recent-release completion evidence')
+    return state
+
+
+def _public_recent_scan(state):
+    public = {key:stamp(state[key]) for key in ('from', 'to', 'checkedAt')}
+    public.update({key:state[key] for key in ('pages', 'events', 'hasMore')})
+    public.update({key:stamp(state[key]) if state[key] is not None else None for key in ('oldestEventAt', 'newestEventAt')})
+    public.update({'order':'desc', 'scope':'frozen48h'})
+    if 'completionBasis' in state:
+        public['completionBasis'] = state['completionBasis']
+        public['historyCompletedThrough'] = stamp(state['historyCompletedThrough']) if state.get('historyCompletedThrough') is not None else None
+    return public
+
+
+def recent_new_status(db, now):
+    result = {}
+    for public, key in (('active', RECENT_NEW_SCAN_KEY), ('queued', RECENT_NEW_SEED_KEY), ('lastCompleted', RECENT_NEW_COMPLETE_KEY)):
+        state = get_meta(db, key)
+        if state is not None:
+            _validated_recent_scan(state, now)
+            watermark = get_meta(db, 'watermark:new')
+            if ((public != 'lastCompleted' and (not state['hasMore'] or 'completionBasis' in state))
+                    or (public == 'queued' and state['pages'] != 1)
+                    or (public == 'lastCompleted' and 'completionBasis' not in state)
+                    or (state.get('completionBasis') == 'history-overlap' and
+                        (type(watermark) is not int or not state['historyCompletedThrough'] <= watermark <= now))):
+                raise SyncError('Invalid recent-release publication evidence')
+        result[public] = _public_recent_scan(state) if state is not None else None
+    expired = get_meta(db, RECENT_NEW_EXPIRED_KEY, [])
+    if not isinstance(expired, list) or len(expired) > 100:
+        raise SyncError('Invalid expired recent-release continuation history')
+    for state in expired:
+        _validated_recent_scan(state, now)
+        detected = state.get('detectedAt')
+        if type(detected) is not int or not state['to'] <= detected <= now or detected-state['from'] <= 30*DAY:
+            raise SyncError('Invalid expired recent-release continuation history')
+    result['expiredWindows'] = len(expired)
+    result['latestExpiredWindow'] = ({'from':stamp(expired[-1]['from']), 'to':stamp(expired[-1]['to']),
+                                     'detectedAt':stamp(expired[-1]['detectedAt'])} if expired else None)
+    return result
+
+
+def _recent_completion(db, state, now):
+    """Retire a query only with its last page or overlap with COMPLETE history."""
+    if not state['hasMore']:
+        return {**state, 'completionBasis':'last-page', 'historyCompletedThrough':None}
+    watermark = get_meta(db, 'watermark:new')
+    coverage = get_meta(db, 'new_history_coverage_v1')
+    if (state['events'] > 0 and type(watermark) is int and 0 < watermark <= now
+            and isinstance(coverage, dict) and coverage.get('mapping') == state['mapping']
+            and type(coverage.get('from')) is int and 0 < coverage['from'] <= state['from']
+            and type(coverage.get('through')) is int and coverage['through'] == watermark
+            and state['oldestEventAt'] <= min(watermark, state['to'])):
+        # Keep actual hasMore: older API pages exist, but the chronological feed
+        # already covers them. Neither that watermark nor head evidence moves.
+        return {**state, 'completionBasis':'history-overlap', 'historyCompletedThrough':min(watermark, state['to'])}
+    return None
+
+
+def record_new_history_coverage(db, state, now):
+    """Prove only a completed, contiguous range for the exact queried services."""
+    baseline = get_meta(db, 'baseline_complete')
+    if type(baseline) is not int or not 0 < baseline <= now:
+        return
+    start = max(state['from'], baseline)
+    if start > state['to']:
+        return
+    previous = get_meta(db, 'new_history_coverage_v1')
+    if (isinstance(previous, dict) and previous.get('mapping') == state['mapping']
+            and type(previous.get('from')) is int and type(previous.get('through')) is int
+            and baseline <= previous['from'] <= previous['through'] <= state['to']
+            and previous['through'] >= start):
+        start = min(start, previous['from'])
+    set_meta(db, 'new_history_coverage_v1', {'from':start, 'through':state['to'], 'mapping':dict(state['mapping'])})
+
+
+def _record_recent_completion(db, completed):
+    previous = get_meta(db, RECENT_NEW_COMPLETE_KEY)
+    if previous is None or completed['to'] >= previous['to']:
+        set_meta(db, RECENT_NEW_COMPLETE_KEY, completed)
+
+
+def _remember_recent_head(db, page, mapping, window, checked_at):
+    dates = [event['timestamp'] for event in page['changes']]
+    cursor = page.get('nextCursor') if page['hasMore'] else None
+    state = {**window, 'checkedAt':checked_at, 'mapping':dict(mapping), 'pages':1, 'events':len(dates),
+             'hasMore':page['hasMore'], 'cursor':cursor, 'seen':[cursor] if cursor else [],
+             'oldestEventAt':min(dates) if dates else None, 'newestEventAt':max(dates) if dates else None}
+    completed = _recent_completion(db, state, checked_at)
+    if completed is not None:
+        _record_recent_completion(db, completed)
+        return
+    active = get_meta(db, RECENT_NEW_SCAN_KEY)
+    if active is None:
+        set_meta(db, RECENT_NEW_SCAN_KEY, state)
+    elif (active['from'], active['to'], active['mapping']) != (state['from'], state['to'], state['mapping']):
+        # Do not reset an active cursor every six hours. Keep the latest head's
+        # exact query/cursor as the next bounded scan; older history retains its
+        # independent, gap-free chronological cursor throughout.
+        queued = get_meta(db, RECENT_NEW_SEED_KEY)
+        if queued is None or queued['to'] < state['to']:
+            set_meta(db, RECENT_NEW_SEED_KEY, state)
+
+
+def sync_recent_new(db, client, now, max_pages=RECENT_NEW_CONTINUATION_PAGES):
+    """Continue recent descending pages before historical catch-up, with reserves."""
+    changed = pages = 0
+    max_pages = min(RECENT_NEW_CONTINUATION_PAGES, max(0, max_pages))
+    while True:
+        state = get_meta(db, RECENT_NEW_SCAN_KEY)
+        if state is None:
+            state = get_meta(db, RECENT_NEW_SEED_KEY)
+            if state is None:
+                break
+            set_meta(db, RECENT_NEW_SCAN_KEY, state)
+            set_meta(db, RECENT_NEW_SEED_KEY, None)
+            db.commit()
+        _validated_recent_scan(state, now)
+        if now-state['from'] > 30*DAY:
+            expired = get_meta(db, RECENT_NEW_EXPIRED_KEY, [])
+            if not isinstance(expired, list) or len(expired) >= 100:
+                raise SyncError('Recent-release query expiry needs review; checkpoint retained')
+            # Preserve the exact expired cursor privately rather than silently
+            # jumping its window. The complete chronological cursor is intact.
+            set_meta(db, RECENT_NEW_EXPIRED_KEY, [*expired, {**state, 'detectedAt':now}])
+            set_meta(db, RECENT_NEW_SCAN_KEY, None)
+            db.commit()
+            continue
+        completed = _recent_completion(db, state, now)
+        if completed is not None:
+            _record_recent_completion(db, completed)
+            set_meta(db, RECENT_NEW_SCAN_KEY, None)
+            db.commit()
+            continue
+        if pages >= max_pages:
+            break
+        budget = request_budget(db, now, getattr(client, 'monthly_limit', MONTHLY_REQUEST_CAP))
+        available = min(budget['requestsRemaining'], max(0, getattr(client, 'run_limit', RUN_REQUEST_CAP)-getattr(client, 'calls', 0)))
+        if budget['conservationMode']:
+            available = min(available, budget['newBacklogRequestsAvailableToday'])
+        old_pending = bool(get_meta(db, 'change_window_v2:new'))
+        if available <= 0:
+            break
+        if old_pending and available == 1 and get_meta(db, 'recent_new_next_lane_v1', 'recent') == 'chronology':
+            set_meta(db, 'recent_new_next_lane_v1', 'recent'); db.commit()
+            break
+        # With just one spare, the lane marker alternates recent and old history
+        # across runs. With more, bounded recent work leaves old work its turn.
+        params = {'country':'in', 'catalogs':','.join(state['mapping'].values()), 'change_type':'new',
+                  'item_type':'show', 'from':state['from'], 'to':state['to'], 'order_direction':'desc', 'cursor':state['cursor']}
+        page = client.get('/changes', params)
+        validate_change_page(page, state['mapping'], state, now)
+        dates = [event['timestamp'] for event in page['changes']]
+        if (len(dates) > 25 or dates != sorted(dates, reverse=True)
+                or (dates and state['oldestEventAt'] is not None and max(dates) > state['oldestEventAt'])):
+            raise SyncError('Invalid recent-release continuation ordering or page size')
+        cursor = page.get('nextCursor') if page['hasMore'] else None
+        if page['hasMore'] and (not isinstance(cursor, str) or not cursor or cursor in state['seen']):
+            raise SyncError('Missing or repeated recent-release continuation cursor')
+        oldest = min([value for value in (state['oldestEventAt'], *dates) if value is not None], default=None)
+        newest = max([value for value in (state['newestEventAt'], *dates) if value is not None], default=None)
+        next_state = {**state, 'checkedAt':now, 'pages':state['pages']+1, 'events':state['events']+len(dates),
+                      'hasMore':page['hasMore'], 'cursor':cursor, 'seen':state['seen']+([cursor] if cursor else []),
+                      'oldestEventAt':oldest, 'newestEventAt':newest}
+        db.execute('SAVEPOINT publish_recent_new')
+        try:
+            page_changed = apply_change_page(db, page, state['mapping'], 'new', now, include_history=True)
+            set_meta(db, RECENT_NEW_SCAN_KEY, next_state)
+            set_meta(db, 'recent_new_next_lane_v1', 'chronology')
+            record_new_publication(db, now, 1, page_changed)
+            completed = _recent_completion(db, next_state, now)
+            if completed is not None:
+                _record_recent_completion(db, completed)
+                set_meta(db, RECENT_NEW_SCAN_KEY, None)
+            db.execute('RELEASE publish_recent_new'); db.commit()
+            changed += page_changed
+        except Exception:
+            db.execute('ROLLBACK TO publish_recent_new'); db.execute('RELEASE publish_recent_new')
+            raise
+        pages += 1
+    return changed
+
+
 def sync_latest_new(db, client, mapping, now):
     """One newest-first public-catalogue page; never advances complete-feed state."""
     monthly_limit = getattr(client, 'monthly_limit', MONTHLY_REQUEST_CAP)
@@ -585,6 +802,7 @@ def sync_latest_new(db, client, mapping, now):
     db.execute('SAVEPOINT publish_latest_new')
     try:
         changed = apply_change_page(db, page, mapping, 'new', now, include_history=True)
+        _remember_recent_head(db, page, mapping, window, now)
         set_meta(db, LATEST_NEW_CHECK_KEY, scan)
         record_new_publication(db, now, 1, changed)
         db.execute('RELEASE publish_latest_new'); db.commit()
@@ -680,6 +898,8 @@ def sync_change_feed(db, client, mapping, kind, started, now):
                     for raw, in db.execute('SELECT body FROM change_pages WHERE kind=? ORDER BY position', (kind,)).fetchall():
                         saved = json.loads(raw)
                         changed += apply_change_page(db, saved['page'], mapping, kind, saved['checkedAt'])
+                if kind == 'new':
+                    record_new_history_coverage(db, next_state, now)
                 set_meta(db, 'watermark:' + kind, next_state['to'])
                 update_complete_watermark(db)
                 set_meta(db, key, None)
@@ -697,12 +917,13 @@ def sync_change_feed(db, client, mapping, kind, started, now):
 def sync(db, client, now, recheck_reports=False):
     def conserving():
         return request_budget(db, now, getattr(client, 'monthly_limit', MONTHLY_REQUEST_CAP))['conservationMode']
+    recent_new_status(db, now) # Validate saved checkpoints before spending quota.
     changed = flush_staged_new_pages(db, now)
     coverage = get_meta(db, 'coverage')
     # Resume the frozen NEW query first with its already-validated mapping;
     # optional coverage refreshes must never spend scarce head-check capacity.
     # Existing authenticated coverage remains usable throughout conservation.
-    pending_new = get_meta(db, 'change_window_v2:new')
+    pending_new = any(bool(get_meta(db, key)) for key in ('change_window_v2:new', RECENT_NEW_SCAN_KEY, RECENT_NEW_SEED_KEY))
     if not coverage or (not conserving() and not pending_new and now - coverage['checkedAt'] >= DAY):
         mapping = platform_map(client.get('/countries/in'))
         if not mapping:
@@ -740,6 +961,7 @@ def sync(db, client, now, recheck_reports=False):
         set_meta(db, 'baseline_complete', now)
         db.commit()
     changed += sync_latest_new(db, client, mapping, now)
+    changed += sync_recent_new(db, client, now)
     # Large change feeds resume from committed pages under the same request caps.
     # New releases must never wait behind an arbitrarily large maintenance feed.
     change_types = ['new'] + sorted(('updated', 'removed'),
@@ -754,6 +976,10 @@ def sync(db, client, now, recheck_reports=False):
             # enforced by Client before every additional page.
             if change_type != 'new' or watermark is None or (previous_watermark is not None and watermark <= previous_watermark):
                 break
+        if change_type == 'new':
+            # Newly completed chronological pages may prove an active recent
+            # window already covered. Retire it without another provider call.
+            changed += sync_recent_new(db, client, now, max_pages=0)
         if change_type == 'new' and recheck_reports and not conserving() and not get_meta(db, 'change_window_v2:new'):
             # Optional lookups never spend scarce or active-backlog capacity.
             changed += recheck_reported_titles(db, client, now)
@@ -771,6 +997,22 @@ def sync(db, client, now, recheck_reports=False):
     update_complete_watermark(db)
     db.commit()
     return changed
+
+def collector_last_attempt(db, now):
+    """Actual provider-run receipt; a cached export never invents a new run."""
+    row = db.execute('SELECT at,status,requests FROM runs ORDER BY id DESC LIMIT 1').fetchone()
+    if row is None:
+        return None
+    at, status, requests = row
+    if (type(at) is not int or not 0 < at <= now or status not in ('success','limited','failed')
+            or type(requests) is not int or not 0 <= requests <= RUN_REQUEST_CAP):
+        return None
+    receipt = get_meta(db, 'collector_attempt_v1', {})
+    run_id = receipt.get('workflowRunId') if isinstance(receipt, dict) and all(
+        receipt.get(key) == value for key, value in (('at',at),('status',status),('requests',requests))) else None
+    if type(run_id) is not int or not 0 < run_id <= 2**53-1:
+        run_id = None
+    return {'at':stamp(at), 'status':status, 'requests':requests, 'workflowRunId':run_id}
 
 def report(db, now):
     runs = db.execute('SELECT at,status,requests,changed,message FROM runs ORDER BY id').fetchall()
@@ -802,6 +1044,8 @@ def report(db, now):
             'streamingFreshness': streaming_freshness(db, now, budget['conservationMode'], budget['monthlyLimit']),
             'newPublication': new_publication(db),
             'latestNewCheck': get_meta(db, LATEST_NEW_CHECK_KEY),
+            'recentNewScan': recent_new_status(db, now),
+            'collectorLastAttempt': collector_last_attempt(db, now),
             'requestsDuringPilot': db.execute('SELECT count(*) FROM requests WHERE at>=?', (begin,)).fetchone()[0],
             'supportedPlatforms': list(coverage.get('mapping', {})), 'missingPlatforms': coverage.get('missing', list(PLATFORMS)),
             'lastSuccessfulUpdate': stamp(get_meta(db, 'last_success')) if get_meta(db, 'last_success') else None,
@@ -874,6 +1118,8 @@ def export_catalog(db, path, now):
               'streamingFreshness': streaming_freshness(db, now, budget['conservationMode'], budget['monthlyLimit']),
               'newPublication': new_publication(db),
               'latestNewCheck': get_meta(db, LATEST_NEW_CHECK_KEY),
+              'recentNewScan': recent_new_status(db, now),
+              'collectorLastAttempt': collector_last_attempt(db, now),
               'syncStatus': latest_run[0] if latest_run else 'unknown',
               'scope': 'Gradually expanded streaming catalog plus tracked additions; search covers imported titles.',
               'catalogBackfill': catalog_backfill_status(db, get_meta(db, 'coverage', {}).get('mapping', {})),
@@ -1063,6 +1309,9 @@ def main():
         status, message, changed = 'failed', str(error), new_publication(db)['changedRecords']-publication_before
     calls = client.calls
     db.execute('INSERT INTO runs(at,status,requests,changed,message) VALUES (?,?,?,?,?)', (now, status, calls, changed, message))
+    workflow_id = os.environ.get('GITHUB_RUN_ID', '')
+    workflow_id = int(workflow_id) if workflow_id.isascii() and workflow_id.isdigit() and 0 < int(workflow_id) <= 2**53-1 else None
+    set_meta(db, 'collector_attempt_v1', {'at':now, 'status':status, 'requests':calls, 'workflowRunId':workflow_id})
     db.commit()
     result = report(db, now)
     target = Path(args.report)

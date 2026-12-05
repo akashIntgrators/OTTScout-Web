@@ -229,7 +229,7 @@ class ReliabilityWorkflowTests(unittest.TestCase):
                 self.assertNotRegex(text, r'STREAMING_API_KEY|TMDB_READ_ACCESS_TOKEN|X-API-Key|streaming-availability\.p\.rapidapi|api\.movieofthenight')
                 allowed = {'-', 'scripts/fetch_public_catalogue.py', 'scripts/build_site.py',
                            'scripts/catalogue_health.py', 'scripts/notify_catalogue_health.py',
-                           'scripts/wait_for_pages_artifact.py'}
+                           'scripts/wait_for_pages_artifact.py', 'scripts/schedule_recovery.py'}
                 for line in commands.splitlines():
                     match = re.match(r'\s*python(?:3)?\s+(\S+)', line)
                     if match:
@@ -249,7 +249,82 @@ class ReliabilityWorkflowTests(unittest.TestCase):
             group = re.search(r'^  group: (.+)$', block[1], re.MULTILINE)
             self.assertIsNotNone(group); groups.append(group[1])
             self.assertRegex(block[1], r'(?m)^  cancel-in-progress: false$')
+            self.assertRegex(block[1], r'(?m)^  queue: max$')
         self.assertEqual(groups, ['ottscout-catalog-pilot'] * 3)
+
+    def test_hourly_recovery_is_non_recursive_and_requires_both_published_and_workflow_evidence(self):
+        recovery = step_with_id(self.watchdog, 'schedule_recovery')
+        self.assertRegex(self.watchdog, r"cron: '43 \* \* \* \*'")
+        self.assertRegex(self.collector, r"cron: '17 0,6,12,18 \* \* \*'")
+        for event, snapshot, heartbeat, expected in [('schedule', 'success', 'success', True),
+                ('workflow_dispatch', 'success', 'success', True), ('workflow_run', 'success', 'success', False),
+                ('schedule', 'failure', 'success', False), ('schedule', 'success', 'failure', False)]:
+            with self.subTest(event=event, snapshot=snapshot, heartbeat=heartbeat):
+                self.assertEqual(condition(recovery, {'github.event_name': event, 'steps.snapshot.outcome': snapshot,
+                                                     'steps.heartbeat.outcome': heartbeat}), expected)
+        self.assertIn('scripts/schedule_recovery.py dispatch', script(recovery))
+        self.assertNotRegex(script(recovery), r'run watch|sleep|--initialize|catalog_sync')
+        self.assertRegex(self.watchdog, r'(?m)^      actions: write$')
+        for text in (self.collector, self.watchdog):
+            self.assertIn('--limit 100 --json databaseId,status,conclusion,createdAt,updatedAt,url,displayTitle,event', text)
+
+    def test_auto_receiver_skip_does_not_fall_through_to_online_collector_or_metadata(self):
+        checker = script(step_with_id(self.collector, 'checker'))
+        for event, slot in [('schedule', ''), ('workflow_dispatch', '2026-12-05T12:00:00Z')]:
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder); binary = root / 'bin'; binary.mkdir(); log = root / 'calls'; output = root / 'output'
+                recorder = root / 'recorder.py'
+                recorder.write_text('import json, os, sys\n'
+                    'with open(os.environ["ARGV_LOG"], "a") as out:\n    out.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                    'raise SystemExit(3 if sys.argv[1:2] == ["scripts/schedule_recovery.py"] else 0)\n')
+                shim = binary / 'python'
+                shim.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' ' + shlex.quote(str(recorder)) + ' "$@"\n')
+                shim.chmod(0o755)
+                env = {'PATH': str(binary), 'ARGV_LOG': str(log), 'GITHUB_OUTPUT': str(output),
+                       'COLLECTOR_EVENT': event, 'RECOVERY_SLOT': slot,
+                       'INITIALIZE': 'false', 'METADATA_ONLY': 'false', 'OFFLINE_ONLY': 'false'}
+                subprocess.run(['/bin/bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', checker],
+                               cwd=root, env=env, check=True, capture_output=True, text=True, timeout=10)
+                calls = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(calls[-1], ['scripts/catalog_sync.py', '--export-cached'])
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(output.read_text(), 'online=false\n')
+                (root / 'reports').mkdir()
+                (root / 'reports/pilot.json').write_text(json.dumps({'requestBudget': {'conservationMode': False}}))
+                output.write_text('')
+                self.run_script(script(step_with_id(self.collector, 'metadata')), root,
+                                {'GITHUB_OUTPUT': str(output), 'OFFLINE_ONLY': 'false', 'METADATA_ONLY': 'false',
+                                 'COLLECTION_ALLOWED': 'false'})
+                self.assertEqual(output.read_text(), 'allowed=false\n')
+
+    def test_rejected_private_state_cannot_create_an_empty_export_or_replace_the_cache(self):
+        checker = script(step_with_id(self.collector, 'checker'))
+        for status in (1, 2, 137):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder); binary = root / 'bin'; binary.mkdir(); log = root / 'calls'; output = root / 'output'
+                recorder = root / 'recorder.py'
+                recorder.write_text('import json, os, sys\n'
+                    'with open(os.environ["ARGV_LOG"], "a") as out:\n    out.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                    'raise SystemExit(int(os.environ["RECEIVER_STATUS"]))\n')
+                shim = binary / 'python'
+                shim.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' ' + shlex.quote(str(recorder)) + ' "$@"\n')
+                shim.chmod(0o755)
+                env = {'PATH': str(binary), 'ARGV_LOG': str(log), 'GITHUB_OUTPUT': str(output),
+                       'RECEIVER_STATUS': str(status), 'COLLECTOR_EVENT': 'schedule', 'RECOVERY_SLOT': '',
+                       'INITIALIZE': 'false', 'METADATA_ONLY': 'false', 'OFFLINE_ONLY': 'false'}
+                result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', checker],
+                                        cwd=root, env=env, check=False, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, status)
+                calls = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], 'scripts/schedule_recovery.py')
+                self.assertEqual(output.read_text(), 'state_valid=false\n')
+                self.assertFalse((root / '.state/catalog.sqlite').exists())
+                self.assertFalse(condition(step_with_id(self.collector, 'recovery'),
+                    {'steps.checker.outcome': 'failure', 'steps.checker.outputs.state_valid': 'false'}))
+                save = next(step for step in steps(self.collector) if 'uses: actions/cache/save@' in step)
+                self.assertFalse(condition(save, {'steps.ledger.outputs.valid': 'true',
+                                                  'steps.checker.outputs.state_valid': 'false'}))
 
     def test_all_pages_deployments_wait_for_the_exact_uploaded_artifact_before_deploying(self):
         for name, text in [('collector', self.collector), ('watchdog', self.watchdog), ('publisher', self.publisher)]:
@@ -293,7 +368,7 @@ class ReliabilityWorkflowTests(unittest.TestCase):
                     self.run_script(script(guard), root, {'ARGV_LOG': str(log)}, record=True)
                     self.assertEqual(json.loads(log.read_text().splitlines()[0])[-2:], ['--input-error', 'website_publication_failed'])
                 save = next(step for step in steps(text) if 'uses: actions/cache/save@' in step)
-                self.assertTrue(condition(save, {'steps.ledger.outputs.valid': 'true'}), 'Publication readiness failure must not discard validated collection progress')
+                self.assertTrue(condition(save, {'steps.ledger.outputs.valid': 'true', 'steps.checker.outputs.state_valid': ''}), 'Publication readiness failure must not discard validated collection progress')
 
     def test_readiness_helper_has_readonly_actions_permission_and_publisher_scopes_its_token(self):
         for text in (self.collector, self.watchdog, self.publisher):
@@ -502,9 +577,9 @@ class ReliabilityWorkflowTests(unittest.TestCase):
                 self.assertEqual(output.read_text(), 'valid=' + str(expected).lower() + '\n')
                 self.assertEqual(path.read_bytes() if path.exists() else None, original, 'Read-only validation cannot initialize or rewrite a ledger')
         save = next(step for step in steps(self.collector) if 'uses: actions/cache/save@' in step)
-        self.assertTrue(condition(save, {'steps.ledger.outputs.valid': 'true'}))
+        self.assertTrue(condition(save, {'steps.ledger.outputs.valid': 'true', 'steps.checker.outputs.state_valid': ''}))
         for invalid in ('false', ''):
-            self.assertFalse(condition(save, {'steps.ledger.outputs.valid': invalid}))
+            self.assertFalse(condition(save, {'steps.ledger.outputs.valid': invalid, 'steps.checker.outputs.state_valid': ''}))
 
     def test_actual_collector_exit_gate_breaks_historical_failure_loop_but_fails_current_critical_causes(self):
         gate = next(step for step in steps(self.collector) if 'name: Fail visibly when freshness is critical' in step)

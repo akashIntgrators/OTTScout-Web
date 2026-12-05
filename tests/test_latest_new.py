@@ -110,21 +110,22 @@ class LatestNewTests(unittest.TestCase):
         self.assertEqual(sync.get_meta(self.db,'change_window_v2:new'),self.pending)
         self.assertEqual(sync.request_budget(self.db,later)['requestsUsed'],380)
 
-    def test_spare_current_capacity_resumes_old_ascending_cursor_but_retains_the_later_head(self):
-        self.usage(376) # Four current attempts: head + two backlog pages + later head.
+    def test_spare_current_capacity_progresses_recent_and_old_queries_but_retains_the_later_head(self):
+        self.usage(376) # Head, one recent page, one old page, and the later head.
         calls=[]
         def reply(request,**kwargs):
             params={key:value[0] for key,value in parse_qs(urlparse(request.full_url).query).items()};calls.append(params)
-            if params['order_direction']=='desc':return Response(page())
+            if params['order_direction']=='desc':
+                return Response(page('tail',NOW-120,True,'recent-2') if params.get('cursor') else page())
             self.assertEqual((int(params['from']),int(params['to'])),(self.pending['from'],self.pending['to']))
             cursor=params['cursor'];index=3 if cursor=='old-2' else 4
             return Response(page('older'+str(index),self.pending['to']-60,True,'old-'+str(index)))
         with patch.object(sync.time,'time',return_value=NOW),patch.object(sync,'urlopen',side_effect=reply):
             self.assertEqual(sync.sync(self.db,sync.Client(self.db,'fixture-not-a-key'),NOW),3)
-        self.assertEqual([p['order_direction'] for p in calls],['desc','asc','asc'])
-        self.assertEqual([p.get('cursor') for p in calls],[None,'old-2','old-3'])
+        self.assertEqual([p['order_direction'] for p in calls],['desc','desc','asc'])
+        self.assertEqual([p.get('cursor') for p in calls],[None,'next','old-2'])
         state=sync.get_meta(self.db,'change_window_v2:new')
-        self.assertEqual((state['cursor'],state['pages'],state['publishedPages']),('old-4',4,4))
+        self.assertEqual((state['cursor'],state['pages'],state['publishedPages']),('old-3',3,3))
         budget=sync.request_budget(self.db,NOW)
         self.assertEqual((budget['requestsUsed'],budget['requestsRemaining'],budget['reservedHeadRequestsToday']),(379,21,1))
 

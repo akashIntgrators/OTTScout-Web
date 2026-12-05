@@ -7,6 +7,10 @@ from pathlib import Path
 import re
 import time
 from urllib.parse import urlparse
+try:
+    from scripts.schedule_policy import GRACE_SECONDS as CHECK_GRACE_SECONDS, release_check_schedule
+except ModuleNotFoundError:
+    from schedule_policy import GRACE_SECONDS as CHECK_GRACE_SECONDS, release_check_schedule
 
 HOUR = 3600
 PLATFORMS = ('Netflix', 'Prime Video', 'Sun NXT', 'JioHotstar', 'ZEE5', 'aha', 'SonyLIV')
@@ -125,6 +129,138 @@ def validated_latest_new_check(value, now):
             'order': 'desc', 'pages': 1, 'scope': 'last48h'}
 
 
+def new_check_interval_seconds(budget):
+    """Read the affordable cadence, never a refresh/publication timestamp.
+
+    The explicit field is emitted by new collectors. The fallback supports
+    already-published snapshots without turning conservation into a six-hour
+    promise. All accepted cadences are bounded to the collector's three plans.
+    """
+    budget = budget if isinstance(budget, dict) else {}
+    explicit = budget.get('newCheckIntervalSeconds')
+    if type(explicit) is int and explicit in (6 * HOUR, 12 * HOUR, 24 * HOUR):
+        return explicit
+    if budget.get('conservationMode') is True:
+        planned = budget.get('plannedPerFutureDay')
+        return 6 * HOUR if type(planned) is int and planned >= 4 else 12 * HOUR if type(planned) is int and planned >= 2 else 24 * HOUR
+    return 6 * HOUR
+
+
+def validated_collector_attempt(value, now):
+    """A cached export may carry this receipt but must never renew its time."""
+    if not isinstance(value, dict):
+        return None
+    at = timestamp(value.get('at'))
+    requests = count(value.get('requests'))
+    if (at is None or at > now or requests is None or requests > 12
+            or value.get('status') not in ('success', 'limited', 'failed')):
+        return None
+    result = {'at': iso(at), 'status': value['status'], 'requests': requests}
+    run_id = value.get('workflowRunId')
+    if run_id is not None:
+        if type(run_id) is not int or not 0 < run_id <= 10 ** 15:
+            return None
+        result['workflowRunId'] = run_id
+    return result
+
+
+def validated_recent_scan(value, now, completed_through=None):
+    """Validate frozen recent pagination without granting full-feed completion."""
+    if not isinstance(value, dict):
+        return None
+    output = {}
+    for name in ('active', 'queued', 'lastCompleted'):
+        raw = value.get(name)
+        if raw is None:
+            output[name] = None
+            continue
+        if not isinstance(raw, dict):
+            return None
+        start, end, checked, oldest, newest = (timestamp(raw.get(key)) for key in
+                                             ('from', 'to', 'checkedAt', 'oldestEventAt', 'newestEventAt'))
+        pages, events = count(raw.get('pages')), count(raw.get('events'))
+        if (None in (start, end, checked, pages, events) or end - start != 48 * HOUR
+                or not 1 <= pages <= 1000 or events > pages * 25 or not end <= checked <= now
+                or raw.get('order') != 'desc' or raw.get('scope') != 'frozen48h'
+                or type(raw.get('hasMore')) is not bool
+                or (name != 'lastCompleted' and raw['hasMore'] is not True)
+                or (name == 'queued' and pages != 1)
+                or (events == 0 and (raw.get('oldestEventAt') is not None or raw.get('newestEventAt') is not None))
+                or (events > 0 and (oldest is None or newest is None or not start <= oldest <= newest <= end))):
+            return None
+        output[name] = {'from':iso(start), 'to':iso(end), 'checkedAt':iso(checked), 'pages':pages, 'events':events,
+                        'hasMore':raw['hasMore'], 'oldestEventAt':iso(oldest), 'newestEventAt':iso(newest),
+                        'order':'desc', 'scope':'frozen48h'}
+        if name == 'lastCompleted':
+            basis = raw.get('completionBasis')
+            history = timestamp(raw.get('historyCompletedThrough'))
+            if basis == 'last-page':
+                if raw['hasMore'] is not False or raw.get('historyCompletedThrough') is not None:
+                    return None
+            elif basis == 'history-overlap':
+                if (raw['hasMore'] is not True or events == 0 or history is None
+                        or not oldest <= history <= end or completed_through is None
+                        or not history <= completed_through <= now):
+                    return None
+            else:
+                return None
+            output[name].update(completionBasis=basis, historyCompletedThrough=iso(history))
+    expired = count(value.get('expiredWindows', 0))
+    raw_gap = value.get('latestExpiredWindow')
+    if expired is None:
+        return None
+    output['expiredWindows'] = expired
+    output['latestExpiredWindow'] = None
+    if expired:
+        if not isinstance(raw_gap, dict):
+            return None
+        start, end, detected = (timestamp(raw_gap.get(key)) for key in ('from', 'to', 'detectedAt'))
+        if (None in (start, end, detected) or end - start != 48 * HOUR
+                or not end <= detected <= now or start >= detected - 30 * 86400):
+            return None
+        output['latestExpiredWindow'] = {'from':iso(start), 'to':iso(end), 'detectedAt':iso(detected)}
+    elif raw_gap is not None:
+        return None
+    return output
+
+
+def new_check_schedule(newest, complete, budget, now):
+    """Separate the latest provider check deadline from full catch-up coverage."""
+    interval = new_check_interval_seconds(budget)
+    candidates = [(timestamp(newest.get('checkedAt')), 'newest-page')] if newest else []
+    if complete is not None:
+        candidates.append((complete, 'complete-feed'))
+    candidates = [(at, basis) for at, basis in candidates if at is not None and at <= now]
+    checked, basis = max(candidates, key=lambda item: (item[0], item[1] == 'newest-page')) if candidates else (None, 'unknown')
+    policy = release_check_schedule(checked, now, interval) if checked is not None else None
+    deadline = policy['alertAfter'] if policy else None
+    overdue = policy['overdueSeconds'] if policy else None
+    remaining = count(budget.get('requestsRemaining')) if isinstance(budget, dict) else None
+    return {'targetIntervalSeconds': 6 * HOUR, 'intervalSeconds': interval, 'graceSeconds': CHECK_GRACE_SECONDS,
+            'lastSuccessfulCheckAt': iso(checked), 'basis': basis,
+            'nextCheckDueAt': iso(policy['dueAt']) if policy else None,
+            'alertAfter': iso(deadline), 'overdueHours': round(overdue / HOUR, 2) if overdue is not None else None,
+            'state': 'unknown' if checked is None else 'budget-paused' if remaining == 0 else 'overdue' if overdue else 'current'}
+
+
+def _receipt_matches_workflow(attempt, row, now):
+    """Do not confuse the final freshness alarm with failed data collection.
+
+    New receipts can name the exact workflow. Legacy receipts need bounded
+    execution times; an old cached receipt alone cannot downgrade a failure.
+    """
+    if not attempt or attempt.get('status') not in ('success', 'limited'):
+        return False
+    start = timestamp(row.get('startedAt') or row.get('run_started_at') or row.get('createdAt') or row.get('created_at'))
+    end = timestamp(row.get('updatedAt') or row.get('updated_at'))
+    observed = timestamp(attempt.get('at'))
+    bounded = (start is not None and end is not None and observed is not None and start <= observed <= end <= now)
+    expected_id = row.get('databaseId', row.get('id'))
+    if attempt.get('workflowRunId') is not None:
+        return bounded and type(expected_id) is int and attempt['workflowRunId'] == expected_id
+    return bounded and end - observed <= 30 * 60
+
+
 def evaluate_health(report=None, catalogue=None, discovery=None, workflow_runs=None, previous=None,
                     now=None, thresholds=None, required_sources=None, input_errors=()):
     """Return (report, persisted progress state). Missing observations cannot be green."""
@@ -221,20 +357,47 @@ def evaluate_health(report=None, catalogue=None, discovery=None, workflow_runs=N
     new_result['publication'] = {'publishedPages': published_pages, 'latestPublishedAt': iso(published_at)}
     # Checking the newest page is useful progress, but cannot certify that all
     # pages in the chronological feed have been collected.
-    latest_check = basis.get('latestNewCheck')
     newest = None
-    if latest_check is not None:
-        newest = validated_latest_new_check(latest_check, now)
-        if newest is not None:
-            checked = timestamp(newest['checkedAt'])
-            if newest['hasMore']:
-                add('newest_page_incomplete', 'warning', 'The newest release page was checked, but more matching changes remain.')
-            if age_level((now - checked) / HOUR):
-                add('newest_check_stale', age_level((now - checked) / HOUR), 'The newest-first release check is behind.',
-                    ageHours=round((now - checked) / HOUR, 2))
-        else:
+    for source in (basis, catalogue):
+        latest_check = source.get('latestNewCheck')
+        if latest_check is None:
+            continue
+        candidate = validated_latest_new_check(latest_check, now)
+        if candidate is None:
             add('newest_check_invalid', 'critical', 'The newest-first release check could not be validated.')
+        elif newest is None or timestamp(candidate['checkedAt']) > timestamp(newest['checkedAt']):
+            newest = candidate
+    if newest is not None and newest['hasMore']:
+        add('newest_page_incomplete', 'warning', 'The newest release page was checked, but more matching changes remain.')
     new_result['latestNewCheck'] = newest
+    recent_raw = basis.get('recentNewScan', catalogue.get('recentNewScan'))
+    recent = validated_recent_scan(recent_raw, now, complete) if recent_raw is not None else None
+    if recent_raw is not None and recent is None:
+        add('recent_scan_invalid', 'critical', 'Recent-release pagination evidence could not be validated.')
+    if recent is not None:
+        completed_recent = recent['lastCompleted']
+        # A fully validated continuation can finish the first page's frozen
+        # window. It never changes the chronological/full-feed watermark.
+        if (completed_recent and newest and completed_recent['from'] == newest['from']
+                and completed_recent['to'] == newest['to']):
+            causes.pop('newest_page_incomplete', None)
+        active_recent = recent['active']
+        if active_recent or recent['queued']:
+            add('recent_scan_incomplete', 'warning', 'Recent-release pages are still being collected.',
+                activePages=active_recent['pages'] if active_recent else 0, queuedWindow=recent['queued'] is not None)
+        if recent['expiredWindows']:
+            add('recent_scan_expired_window', 'critical',
+                'A recent-release query expired before all pages were collected; the coverage gap is retained.',
+                expiredWindows=recent['expiredWindows'], latestExpiredWindow=recent['latestExpiredWindow'])
+    new_result['recentScan'] = recent
+    check_schedule = new_check_schedule(newest, complete, basis.get('requestBudget'), now)
+    if timestamp(check_schedule['alertAfter']) is not None and now > timestamp(check_schedule['alertAfter']):
+        overdue = now - timestamp(check_schedule['alertAfter'])
+        severity = 'critical' if overdue > check_schedule['intervalSeconds'] else 'warning'
+        add('release_check_missed', severity, 'An expected new-release check was missed or delayed.',
+            lastSuccessfulCheckAt=check_schedule['lastSuccessfulCheckAt'], nextCheckDueAt=check_schedule['nextCheckDueAt'],
+            intervalHours=check_schedule['intervalSeconds'] // HOUR, overdueHours=check_schedule['overdueHours'],
+            budgetPaused=check_schedule['state'] == 'budget-paused')
     pending_feeds = {}
     for kind in ('new', 'updated', 'removed'):
         raw_feed = freshness.get(kind)
@@ -255,6 +418,19 @@ def evaluate_health(report=None, catalogue=None, discovery=None, workflow_runs=N
     if attempt_at and attempt_at > now:
         add('collector_attempt_unknown', 'critical', 'The latest collector attempt has an invalid time.')
         attempt_at = None
+    receipt = None
+    for source in (basis, catalogue):
+        raw_receipt = source.get('collectorLastAttempt')
+        if raw_receipt is None:
+            continue
+        candidate = validated_collector_attempt(raw_receipt, now)
+        if candidate is None:
+            add('collector_attempt_invalid', 'critical', 'The saved collector attempt receipt could not be validated.')
+        elif receipt is None or timestamp(candidate['at']) > timestamp(receipt['at']):
+            receipt = candidate
+    if receipt is not None and (attempt_at is None or timestamp(receipt['at']) >= attempt_at):
+        latest = receipt
+        attempt_at = timestamp(receipt['at'])
     if latest.get('status') == 'failed':
         add('collector_attempt_failed', 'critical', 'The latest collector attempt failed.')
     collector = {'latestAttempt': {'at': iso(attempt_at), 'status': latest.get('status') if latest.get('status') in ('success', 'limited', 'failed') else 'unknown',
@@ -288,7 +464,12 @@ def evaluate_health(report=None, catalogue=None, discovery=None, workflow_runs=N
                 heartbeat['lastCompleted'] = {'at': iso(finished_at), 'conclusion': final if final in ('success', 'failure', 'cancelled', 'timed_out', 'action_required', 'neutral', 'skipped') else 'unknown',
                                                'url': workflow_url(finished.get('url') or finished.get('html_url'))}
                 if final in ('failure', 'cancelled', 'timed_out', 'action_required'):
-                    add('collector_workflow_failed', 'critical', 'The latest completed collector workflow did not succeed.')
+                    if _receipt_matches_workflow(receipt, finished, now):
+                        heartbeat['lastCompleted']['collectionOutcome'] = receipt['status']
+                        add('collector_workflow_after_collection_failed', 'warning',
+                            'Collection completed, but a later workflow step did not succeed.')
+                    else:
+                        add('collector_workflow_failed', 'critical', 'The latest completed collector workflow did not succeed; collection outcome is unconfirmed.')
                 elif final not in ('success', 'neutral', 'skipped'):
                     add('collector_workflow_unknown', 'critical', 'The completed collector workflow outcome is unknown.')
                 elif final in ('neutral', 'skipped'):
@@ -313,9 +494,12 @@ def evaluate_health(report=None, catalogue=None, discovery=None, workflow_runs=N
                      'newFeedDailyLimit', 'newFeedRequestsToday', 'newFeedRequestsRemainingToday', 'protectedFutureDays',
                      'protectedFutureDailyTarget', 'plannedPerFutureDay', 'protectedFutureRequests', 'emergencyReserve',
                      'catchupDailyLimit', 'freshRequestsAvailableToday', 'futureHeadChecksToday',
-                     'reservedHeadRequestsToday', 'newBacklogRequestsAvailableToday')}
+                     'reservedHeadRequestsToday', 'newBacklogRequestsAvailableToday', 'newCheckIntervalSeconds')}
     for key in ('conservationMode', 'capacityInsufficient', 'newFeedBacklog'):
         budget_result[key] = budget.get(key) if type(budget.get(key)) is bool else None
+    interval = budget.get('newCheckIntervalSeconds')
+    if interval is not None and (type(interval) is not int or interval not in (6 * HOUR, 12 * HOUR, 24 * HOUR)):
+        add('request_budget_interval_invalid', 'critical', 'The affordable release-check interval could not be validated.')
     limit, used, remaining = (budget_result[k] for k in ('monthlyLimit', 'requestsUsed', 'requestsRemaining'))
     if None in (limit, used, remaining) or limit > 400 or remaining != max(0, limit - used):
         add('request_budget_unknown', 'critical', 'The protected streaming-request budget could not be validated.')
@@ -485,7 +669,7 @@ def evaluate_health(report=None, catalogue=None, discovery=None, workflow_runs=N
     result = {'schemaVersion': 1, 'evaluatedAt': now, 'generatedAt': iso(now), 'status': status,
               'summary': 'Monitored release checks are current; catalogue coverage remains partial.' if status == 'normal' else 'Catalogue release monitoring needs attention.',
               'causes': ordered, 'newFeed': new_result, 'pendingFeeds': pending_feeds, 'collector': collector,
-              'heartbeat': heartbeat, 'requestBudget': budget_result,
+              'heartbeat': heartbeat, 'requestBudget': budget_result, 'checkSchedule': check_schedule,
               'officialDiscovery': {'evaluatedAt': iso(evaluated), 'sources': source_results,
                                     'unverifiedCandidates': unverified_total, 'missingRequiredSources': missing_sources,
                                     'sourceFlagConflicts': flag_conflicts_total,

@@ -299,6 +299,8 @@ class BudgetTests(unittest.TestCase):
         def reply(request, **kwargs):
             params = {key:values[0] for key,values in parse_qs(urlparse(request.full_url).query).items()}
             requested.append(params)
+            if params.get('order_direction') == 'desc':
+                return Response({'shows':{},'changes':[],'hasMore':False})
             page = int(params.get('cursor','0'))+1
             return Response({'shows':{},'changes':[],'hasMore':page<3,'nextCursor':str(page)})
         with patch.object(sync.time,'time',return_value=NOW), patch.object(sync,'urlopen',side_effect=reply):

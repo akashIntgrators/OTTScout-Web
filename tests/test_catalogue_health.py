@@ -15,22 +15,22 @@ NOW = 1795190400
 HOUR = 3600
 
 
-def fixtures():
-    feed = {'completedThrough': health.iso(NOW - 60), 'pendingWindow': None}
+def fixtures(now=NOW):
+    feed = {'completedThrough': health.iso(now - 60), 'pendingWindow': None}
     budget = {'monthlyLimit': 400, 'requestsUsed': 50, 'requestsRemaining': 350, 'freshnessReserve': 100,
               'newFeedDailyLimit': 4, 'newFeedRequestsToday': 1, 'newFeedRequestsRemainingToday': 3}
     report = {'streamingFreshness': {'new': feed}, 'requestBudget': budget,
-              'runs': [{'at': health.iso(NOW - 60), 'status': 'success', 'requests': 1}],
+              'runs': [{'at': health.iso(now - 60), 'status': 'success', 'requests': 1}],
               'catalogBackfill': {'complete': False, 'completedTasks': 0, 'totalTasks': 10}}
     catalogue = {'schemaVersion': 1, 'mode': 'live', 'updatedAt': '2026-11-13T07:02:34+00:00',
                  'titles': [{'id': 'motn:123', 'title': 'An old title', 'year': 1990, 'weeklyEvents': [],
                              'offers': [{'platform': 'Netflix', 'link': 'https://www.netflix.com/in/title/81749470'}]}],
                  'coverage': ['Netflix', 'SonyLIV'], 'missingPlatforms': ['Sun NXT', 'aha'],
                  'streamingFreshness': deepcopy(report['streamingFreshness']), 'requestBudget': deepcopy(budget)}
-    sources = [{'id': ident, 'platform': 'SonyLIV', 'required': True, 'lastAttemptAt': NOW - 60,
-                'lastSuccessAt': NOW - 60, 'status': 'ok', 'candidates': 0, 'confirmed': 0,
+    sources = [{'id': ident, 'platform': 'SonyLIV', 'required': True, 'lastAttemptAt': now - 60,
+                'lastSuccessAt': now - 60, 'status': 'ok', 'candidates': 0, 'confirmed': 0,
                 'gaps': 0, 'errors': [], 'unverifiedCandidates': []} for ident in ('sony-movies', 'sony-series')]
-    discovery = {'schemaVersion': 1, 'evaluatedAt': NOW - 60, 'sources': sources,
+    discovery = {'schemaVersion': 1, 'evaluatedAt': now - 60, 'sources': sources,
                  'requiredSources': ['sony-movies', 'sony-series'], 'expectedVerifiedRecent': []}
     return report, catalogue, discovery
 
@@ -44,10 +44,192 @@ def signals(result):
     return {c['code']: c['severity'] for c in result['causes']}
 
 
+def head_check(at, more=False):
+    return {'checkedAt': health.iso(at), 'from': health.iso(at - 48 * HOUR),
+            'to': health.iso(at), 'oldestEventAt': None, 'newestEventAt': None,
+            'hasMore': more, 'events': 0, 'order': 'desc', 'pages': 1, 'scope': 'last48h'}
+
+
+def recent_scan(at, more=True, pages=2):
+    return {'from':health.iso(at - 48 * HOUR), 'to':health.iso(at), 'checkedAt':health.iso(at + 30),
+            'pages':pages, 'events':pages * 25, 'hasMore':more,
+            'oldestEventAt':health.iso(at - 2 * HOUR), 'newestEventAt':health.iso(at - 40),
+            'order':'desc', 'scope':'frozen48h'}
+
+
 class CatalogueHealthTests(unittest.TestCase):
     def evaluate(self, values=None, **kwargs):
         report, catalogue, discovery = values or fixtures()
         return health.evaluate_health(report, catalogue, discovery, now=NOW, **kwargs)
+
+    def test_expected_release_check_uses_affordable_cadence_and_one_hour_grace(self):
+        checked = health.timestamp('2026-11-20T08:13:00Z')
+        for cadence, when, due, expected_severity in [
+            (6, '2026-11-20T13:17:00Z', '2026-11-20T12:17:00Z', None),
+            (6, '2026-11-20T13:17:01Z', '2026-11-20T12:17:00Z', 'warning'),
+            (6, '2026-11-20T19:17:01Z', '2026-11-20T12:17:00Z', 'critical'),
+            (12, '2026-11-20T13:17:00Z', '2026-11-20T12:17:00Z', None),
+            (12, '2026-11-20T13:17:01Z', '2026-11-20T12:17:00Z', 'warning'),
+            (24, '2026-11-21T00:17:00Z', '2026-11-21T00:17:00Z', None),
+            (24, '2026-11-21T01:17:01Z', '2026-11-21T00:17:00Z', 'warning')]:
+            with self.subTest(cadence=cadence, when=when):
+                now = health.timestamp(when)
+                values = fixtures(now); report = values[0]
+                report['streamingFreshness']['new']['completedThrough'] = health.iso(now - 96 * HOUR)
+                report['latestNewCheck'] = head_check(checked)
+                report['requestBudget']['newCheckIntervalSeconds'] = cadence * HOUR
+                result, _ = health.evaluate_health(*values, now=now)
+                self.assertEqual(signals(result).get('release_check_missed'), expected_severity)
+                schedule = result['checkSchedule']
+                self.assertEqual(schedule['intervalSeconds'], cadence * HOUR)
+                self.assertEqual(schedule['lastSuccessfulCheckAt'], health.iso(checked))
+                self.assertEqual(schedule['nextCheckDueAt'], health.iso(health.timestamp(due)))
+                self.assertEqual(schedule['basis'], 'newest-page')
+                # A current page observation still cannot certify old catch-up.
+                self.assertEqual(signals(result)['new_feed_stale'], 'critical')
+
+    def test_old_reports_and_fresh_publication_times_cannot_renew_source_checks(self):
+        report, cat, discovery = fixtures()
+        cat['streamingFreshness']['new']['completedThrough'] = health.iso(NOW - 3 * 86400)
+        cat['latestNewCheck'] = head_check(NOW - 9 * HOUR)
+        cat['generatedAt'] = health.iso(NOW)
+        cat['collectorLastAttempt'] = {'at': health.iso(NOW - 9 * HOUR), 'status': 'limited', 'requests': 12}
+        rows = [{'status':'in_progress', 'createdAt':health.iso(NOW - 1)}]
+        result, _ = health.evaluate_health(catalogue=cat, discovery=discovery, workflow_runs=rows, now=NOW)
+        self.assertEqual(signals(result)['release_check_missed'], 'warning')
+        self.assertEqual(result['checkSchedule']['lastSuccessfulCheckAt'], cat['latestNewCheck']['checkedAt'])
+        self.assertEqual(result['collector']['latestAttempt']['at'], cat['collectorLastAttempt']['at'])
+        self.assertEqual(result['newFeed']['completedThrough'], cat['streamingFreshness']['new']['completedThrough'])
+
+    def test_legacy_full_completion_is_source_evidence_and_conservation_cadence_is_preserved(self):
+        values = fixtures()
+        result, _ = self.evaluate(values)
+        self.assertEqual(result['checkSchedule']['basis'], 'complete-feed')
+        self.assertNotIn('release_check_missed', signals(result))
+        for planned, expected in [(4, 6), (2, 12), (1, 24), (0, 24), (True, 24)]:
+            values[0]['requestBudget'].update(conservationMode=True, plannedPerFutureDay=planned)
+            result, _ = self.evaluate(values)
+            self.assertEqual(result['checkSchedule']['intervalSeconds'], expected * HOUR)
+        values[0]['requestBudget']['newCheckIntervalSeconds'] = True
+        self.assertIn('request_budget_interval_invalid', signals(self.evaluate(values)[0]))
+
+    def test_exhausted_budget_discloses_a_missed_check_without_loosening_caps(self):
+        values = fixtures()
+        values[0]['streamingFreshness']['new']['completedThrough'] = health.iso(NOW - 9 * HOUR)
+        values[0]['requestBudget'].update(requestsUsed=400, requestsRemaining=0, newCheckIntervalSeconds=6 * HOUR)
+        result, _ = self.evaluate(values)
+        cause = next(c for c in result['causes'] if c['code'] == 'release_check_missed')
+        self.assertTrue(cause['details']['budgetPaused'])
+        self.assertEqual(result['checkSchedule']['state'], 'budget-paused')
+        self.assertIn('request_budget_exhausted', signals(result))
+        self.assertEqual(values[0]['requestBudget']['requestsUsed'], 400)
+
+    def test_confirmed_collection_receipt_separates_later_workflow_failure_from_failed_import(self):
+        values = fixtures()
+        values[0]['collectorLastAttempt'] = {'at':health.iso(NOW - 60), 'status':'limited', 'requests':12}
+        rows = [{'databaseId':123, 'status':'completed', 'conclusion':'failure',
+                 'createdAt':health.iso(NOW - 90), 'updatedAt':health.iso(NOW - 30)}]
+        result, _ = self.evaluate(values, workflow_runs=rows)
+        self.assertNotIn('collector_workflow_failed', signals(result))
+        self.assertEqual(signals(result)['collector_workflow_after_collection_failed'], 'warning')
+        self.assertEqual(result['heartbeat']['lastCompleted']['collectionOutcome'], 'limited')
+        self.assertEqual(result['collector']['latestAttempt']['status'], 'limited')
+        # An older or unrelated cached receipt cannot explain a newer failure.
+        for receipt in [{'at':health.iso(NOW - HOUR), 'status':'limited', 'requests':12},
+                        {'at':health.iso(NOW - 60), 'status':'limited', 'requests':12, 'workflowRunId':456},
+                        {'at':health.iso(NOW - 60), 'status':'failed', 'requests':1}]:
+            values[0]['collectorLastAttempt'] = receipt
+            result, _ = self.evaluate(values, workflow_runs=rows)
+            self.assertEqual(signals(result)['collector_workflow_failed'], 'critical')
+        self.assertIn('collector_attempt_failed', signals(result))
+
+    def test_invalid_receipt_is_visible_and_cannot_leak_or_hide_failures(self):
+        values = fixtures()
+        for receipt in [{'at':health.iso(NOW + 1), 'status':'limited', 'requests':12},
+                        {'at':health.iso(NOW - 60), 'status':'success', 'requests':13},
+                        {'at':health.iso(NOW - 60), 'status':'SECRET@example.test', 'requests':0},
+                        {'at':health.iso(NOW - 60), 'status':'success', 'requests':True},
+                        {'at':health.iso(NOW - 60), 'status':'success', 'requests':1, 'workflowRunId':'SECRET'}]:
+            values[0]['collectorLastAttempt'] = receipt
+            result, _ = self.evaluate(values)
+            self.assertIn('collector_attempt_invalid', signals(result))
+            self.assertNotIn('SECRET', json.dumps(result))
+
+    def test_recent_continuation_completion_does_not_advance_historical_watermark(self):
+        values = fixtures(); report = values[0]
+        report['streamingFreshness']['new']['completedThrough'] = health.iso(NOW - 30 * HOUR)
+        report['latestNewCheck'] = {**head_check(NOW - 60, more=True), 'events':25,
+                                   'oldestEventAt':health.iso(NOW - HOUR), 'newestEventAt':health.iso(NOW - 100)}
+        report['recentNewScan'] = {'active':recent_scan(NOW - 60), 'queued':None, 'lastCompleted':None,
+                                  'expiredWindows':0, 'latestExpiredWindow':None}
+        result, _ = self.evaluate(values)
+        self.assertEqual(signals(result)['recent_scan_incomplete'], 'warning')
+        self.assertEqual(result['newFeed']['recentScan']['active']['pages'], 2)
+        completed = {**recent_scan(NOW - 60, more=False), 'completionBasis':'last-page', 'historyCompletedThrough':None}
+        report['recentNewScan'].update(active=None, lastCompleted=completed)
+        result, _ = self.evaluate(values)
+        self.assertNotIn('recent_scan_incomplete', signals(result))
+        self.assertNotIn('newest_page_incomplete', signals(result))
+        self.assertEqual(result['newFeed']['recentScan']['lastCompleted'], completed)
+        self.assertEqual(result['newFeed']['completedThrough'], health.iso(NOW - 30 * HOUR))
+        self.assertEqual(signals(result)['new_feed_stale'], 'critical')
+
+    def test_recent_history_overlap_requires_a_valid_full_feed_proof(self):
+        values = fixtures(); report = values[0]
+        watermark = NOW - 30 * HOUR
+        report['streamingFreshness']['new']['completedThrough'] = health.iso(watermark)
+        report['latestNewCheck'] = head_check(NOW - 60, more=True)
+        completed = {**recent_scan(NOW - 60), 'oldestEventAt':health.iso(watermark - HOUR),
+                     'completionBasis':'history-overlap', 'historyCompletedThrough':health.iso(watermark)}
+        report['recentNewScan'] = {'active':None, 'queued':None, 'lastCompleted':completed}
+        result, _ = self.evaluate(values)
+        self.assertNotIn('recent_scan_invalid', signals(result))
+        self.assertNotIn('newest_page_incomplete', signals(result))
+        self.assertEqual(result['newFeed']['recentScan']['lastCompleted']['hasMore'], True)
+        self.assertEqual(signals(result)['new_feed_stale'], 'critical')
+        # The full feed can move beyond a saved frozen query. Its overlap proof
+        # remains capped at that query's end and cannot inherit a future bound.
+        report['streamingFreshness']['new']['completedThrough'] = health.iso(NOW - 20)
+        report['recentNewScan']['lastCompleted'] = {**completed, 'historyCompletedThrough':completed['to']}
+        result, _ = self.evaluate(values)
+        self.assertNotIn('recent_scan_invalid', signals(result))
+        self.assertEqual(result['newFeed']['recentScan']['lastCompleted']['historyCompletedThrough'], completed['to'])
+        report['streamingFreshness']['new']['completedThrough'] = health.iso(watermark)
+        for patch in [{'historyCompletedThrough':health.iso(watermark + HOUR)},
+                      {'historyCompletedThrough':health.iso(watermark - 2 * HOUR)},
+                      {'historyCompletedThrough':None}, {'completionBasis':'last-page'},
+                      {'hasMore':False}, {'events':0, 'oldestEventAt':None, 'newestEventAt':None}]:
+            with self.subTest(patch=patch):
+                report['recentNewScan']['lastCompleted'] = {**completed, **patch}
+                result, _ = self.evaluate(values)
+                self.assertIn('recent_scan_invalid', signals(result))
+                self.assertIsNone(result['newFeed']['recentScan'])
+
+    def test_invalid_recent_pagination_cannot_claim_a_complete_window(self):
+        values = fixtures(); valid = recent_scan(NOW - 60)
+        for patch in [{'hasMore':False}, {'events':51}, {'pages':True}, {'pages':1001},
+                      {'checkedAt':health.iso(NOW - 61)}, {'from':health.iso(NOW - 47 * HOUR)},
+                      {'events':0}, {'oldestEventAt':health.iso(NOW - 49 * HOUR)}, {'scope':'SECRET'}]:
+            with self.subTest(patch=patch):
+                values[0]['recentNewScan'] = {'active':{**valid, **patch}, 'queued':None, 'lastCompleted':None}
+                result, _ = self.evaluate(values)
+                self.assertIn('recent_scan_invalid', signals(result))
+                self.assertNotIn('SECRET', json.dumps(result))
+        values[0]['recentNewScan'] = {'active':None, 'queued':valid, 'lastCompleted':None}
+        self.assertIn('recent_scan_invalid', signals(self.evaluate(values)[0]))
+
+    def test_expired_recent_query_remains_a_visible_gap_despite_a_fresh_check(self):
+        values = fixtures()
+        values[0]['latestNewCheck'] = head_check(NOW - 60)
+        gap = {'from':health.iso(NOW - 31 * 86400), 'to':health.iso(NOW - 29 * 86400), 'detectedAt':health.iso(NOW - 60)}
+        values[0]['recentNewScan'] = {'active':None, 'queued':None, 'lastCompleted':None,
+                                     'expiredWindows':1, 'latestExpiredWindow':gap}
+        result, _ = self.evaluate(values)
+        self.assertEqual(result['checkSchedule']['state'], 'current')
+        self.assertEqual(signals(result)['recent_scan_expired_window'], 'critical')
+        self.assertEqual(result['newFeed']['recentScan']['latestExpiredWindow'], gap)
+        values[0]['recentNewScan']['expiredWindows'] = 0
+        self.assertIn('recent_scan_invalid', signals(self.evaluate(values)[0]))
 
     def test_explicit_permission_pause_is_a_coverage_warning_without_renewing_checks(self):
         values = fixtures()

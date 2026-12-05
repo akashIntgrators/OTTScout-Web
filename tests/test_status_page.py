@@ -33,3 +33,23 @@ class StatusPageTests(unittest.TestCase):
             self.assertIn('374 / 400', html)
             self.assertIn('&lt;script&gt;bad&lt;/script&gt;', html)
             self.assertNotIn('<script>bad</script>', html)
+
+    def test_check_deadline_collection_outcome_and_recent_coverage_are_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); (root / 'data').mkdir()
+            report = {'status':'warning', 'evaluatedAt':1795194000,
+                      'newFeed':{'completedThrough':'2026-11-13T07:45:00Z',
+                                 'latestNewCheck':{'checkedAt':'2026-11-19T07:45:00Z'},
+                                 'recentScan':{'lastCompleted':{'to':'2026-11-19T07:45:00Z'}}},
+                      'checkSchedule':{'intervalSeconds':43200, 'nextCheckDueAt':'2026-11-19T12:17:00Z'},
+                      'collector':{'latestAttempt':{'at':'2026-11-19T07:46:00Z', 'status':'limited'}},
+                      'heartbeat':{'lastRunAt':'2026-11-19T07:43:00Z'}}
+            (root / 'data/catalogue-health.json').write_text(json.dumps(report))
+            html = render_status(root)
+            self.assertIn('Current affordable check interval</dt><dd>12 hours', html)
+            self.assertIn('Next new-release check due</dt><dd>19 November, 05:47 PM IST', html)
+            self.assertIn('Latest provider collection attempt</dt><dd>19 November, 01:16 PM IST · Limited by request budget', html)
+            self.assertIn('Recent release window covered through</dt><dd>19 November, 01:15 PM IST', html)
+            self.assertIn('New-release feed complete through</dt><dd>13 November, 01:15 PM IST', html)
+            self.assertIn('fixed UTC slots', html)
+            self.assertIn('does not certify that the provider lists every OTT release', html)
