@@ -2,9 +2,30 @@
 from datetime import datetime, timedelta, timezone
 from html import escape
 import json
+try:
+    from scripts.catalogue_health import timestamp
+    from scripts.schedule_policy import release_check_schedule
+except ModuleNotFoundError:
+    from catalogue_health import timestamp
+    from schedule_policy import release_check_schedule
 
 IST = timezone(timedelta(hours=5, minutes=30))
 SOURCE_NAMES = {'sony-movies': 'SonyLIV movies', 'sony-series': 'SonyLIV series', 'netflix-tudum': 'Netflix announcements'}
+
+
+def _alert_after(schedule, budget, evaluated):
+    """Expose only the saved, consistent deadline; never infer a provider check."""
+    if schedule.get('state') not in ('current', 'overdue') or budget.get('requestsRemaining') == 0:
+        return 0
+    try:
+        policy = release_check_schedule(timestamp(schedule.get('lastSuccessfulCheckAt')), evaluated,
+                                        schedule.get('intervalSeconds'))
+    except ValueError:
+        return 0
+    deadline = timestamp(schedule.get('alertAfter'))
+    if deadline != policy['alertAfter'] or timestamp(schedule.get('nextCheckDueAt')) != policy['dueAt']:
+        return 0
+    return deadline
 
 
 def _date(value):
@@ -36,6 +57,7 @@ def render_status(root):
     heartbeat = value.get('heartbeat') if isinstance(value.get('heartbeat'), dict) else {}
     budget = value.get('requestBudget') if isinstance(value.get('requestBudget'), dict) else {}
     schedule = value.get('checkSchedule') if isinstance(value.get('checkSchedule'), dict) else {}
+    alert_after = _alert_after(schedule, budget, evaluated)
     collector = value.get('collector') if isinstance(value.get('collector'), dict) else {}
     attempt = collector.get('latestAttempt') if isinstance(collector.get('latestAttempt'), dict) else {}
     interval = schedule.get('intervalSeconds')
@@ -63,7 +85,8 @@ def render_status(root):
         source = SOURCE_NAMES.get(str(row.get('code', '')).split(':')[-1])
         message = str(row.get('message', 'An update check needs attention.'))
         issues += '<li>' + escape((source + ': ' if source else '') + message) + '</li>'
-    content = ('<section class="status-summary" data-status-evaluated="' + str(evaluated) + '">'
+    content = ('<section class="status-summary" data-status-evaluated="' + str(evaluated)
+        + '" data-status-alert-after="' + str(alert_after) + '">'
         '<h2 id="freshness-heading" aria-live="polite">' + escape(title) + '</h2>'
         '<p id="freshness-explanation">' + escape(str(value.get('summary') or 'No current monitoring report is available.')) + '</p>'
         '<p>Report checked: <time>' + escape(_date(evaluated)) + '</time>. This page uses India time.</p></section>'
@@ -87,6 +110,6 @@ def render_status(root):
         '<p>SonyLIV website scraping is paused until permission is obtained. Netflix automatic discovery remains blocked. Reviewed corrections are a separate path and never become public catalogue facts merely because someone submits a report.</p>'
         '<p>Missing language, original-language or availability evidence stays unverified. Coverage remains partial; unsupported sources and gaps are recorded rather than labelled as checked.</p>'
         '<p>Fresh releases take priority over older imports. Every streaming request, including a failed attempt, shares the enforced monthly and per-run limits. Official website checks and this status page make no streaming-provider or TMDB API calls.</p>'
-        '<p>GitHub issue alerts stay open while a freshness incident remains and close after recovery. The monitor runs separately from the collector, so a missed collector run can still be detected. GitHub notification delivery depends on your repository notification settings.</p>'
-        '<script src="/web/catalogue-status.js?v=1" defer></script>')
+        '<p>GitHub issue alerts stay open while a freshness incident remains and close after recovery. Issue alerts require the monitor to run; both the monitor and collector depend on GitHub scheduling. This page can show a passed release-check deadline from its saved report even if neither job runs. GitHub notification delivery depends on your repository notification settings.</p>'
+        '<script src="/web/catalogue-status.js?v=2" defer></script>')
     return content
