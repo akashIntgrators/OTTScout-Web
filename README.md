@@ -53,3 +53,11 @@ SonyLIV website scraping is **paused pending permission**; it makes no Sony requ
 An hourly watchdog and a post-collector check evaluate published evidence, workflow heartbeat, delayed feeds and verified publication gaps without direct movie API calls. A configured independent hourly cron-job.org backup can start the watchdog without GitHub's scheduled trigger; any recovery collector still uses the existing cadence and request guards. See [backup operation and verification](docs/schedule-recovery.md#independent-hourly-backup). [Public status](https://ottscout.techiwithhelmet.com/data-status/) and a single bot-managed GitHub incident distinguish actual freshness from a successful website deployment. Monitoring is not proof of complete OTT coverage.
 
 Coverage is gradually imported and incomplete; provider support is checked rather than assumed. Audio/subtitles are offer-specific, original language is separate, and unknown dubbing is not inferred. Episode tracking and release email alerts are future work. Provider secrets remain in GitHub Actions, and private collector state must not be published with the website.
+
+## Open-page catalogue refresh
+
+An open dashboard revalidates only the published catalogue and health JSON every 30 minutes while visible, with an overdue check when it becomes visible or the connection returns. Conditional requests reuse unchanged data; failures keep the last loaded catalogue and retry after five active minutes. Each request has a total deadline, including the response body. These browser checks never call a movie API or spend the collector's request allowance.
+
+A newer newest-page check can update the dashboard even while the separate complete-feed watermark remains unchanged. Older source snapshots are rejected. Search, filters, saved titles, pagination, expanded dates and watch options are retained; rendering waits while it would interrupt an active control or dialog. Health warnings use the report's source evidence and saved deadline rather than the time the browser downloaded it.
+
+This browser policy is separate from native-app and widget scheduling. Server publication, automatic browser revalidation, native foreground refresh and independent widget background refresh each need their own observed check; one passing does not establish the others.

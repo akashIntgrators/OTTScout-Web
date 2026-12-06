@@ -241,6 +241,10 @@ def build(root=ROOT, now=None):
     if home_freshness_script.exists():
         (target / 'web').mkdir(exist_ok=True)
         shutil.copy2(home_freshness_script, target / 'web/home-freshness.js')
+    refresh_script = root / 'web/public-refresh.js'
+    if refresh_script.exists():
+        (target / 'web').mkdir(exist_ok=True)
+        shutil.copy2(refresh_script, target / 'web/public-refresh.js')
     if (root / 'app-ads.txt').exists():
         shutil.copy2(root / 'app-ads.txt', target / 'app-ads.txt')
     if (root / 'web/account.js').exists():

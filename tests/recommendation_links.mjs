@@ -43,6 +43,17 @@ test('opening shows the exact title without saving or launching another applicat
   assert.equal(view.field('poster').src,movie.poster);assert.equal(view.field('app').href,'ottscout://recommend/motn%3A42');
   assert.equal(view.field('app').onclick,undefined);assert.equal(view.writes.length,0);assert.equal(view.state.ids.size,0);
 });
+test('a background catalogue update resolves a recommendation without taking keyboard focus',()=>{
+  let catalogue={ready:true,catalogue:{titles:[]}};
+  const view=fixture({getCatalogue:()=>catalogue});
+  const doc=view.root.ownerDocument;
+  assert.equal(doc.activeElement,doc.body);
+  catalogue={ready:true,catalogue:{titles:[movie]}};
+  view.receiver.refresh({focus:false});
+  assert.equal(view.field('title').textContent,movie.title);
+  assert.equal(view.field('approve').hidden,false);assert.equal(doc.activeElement,doc.body);
+  assert.equal(view.writes.length,0);
+});
 test('explicit approval saves once and cannot toggle a title off',async()=>{
   const view=fixture();await view.field('approve').onclick();
   assert.deepEqual(view.writes,[{id:'motn:42',uid:null}]);assert.equal(view.state.ids.has('motn:42'),true);
