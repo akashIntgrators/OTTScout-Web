@@ -73,7 +73,9 @@ class StatusPageTests(unittest.TestCase):
             self.assertIn('data-status-alert-after="' + str(deadline) + '"', html)
             self.assertIn('/web/catalogue-status.js?v=2', html)
             self.assertIn('Issue alerts require the monitor to run', html)
-            self.assertIn('both the monitor and collector depend on GitHub scheduling', html)
+            self.assertIn('Both the monitor and collector execute on GitHub Actions', html)
+            self.assertIn('a configured independent hourly backup from cron-job.org can start the monitor', html)
+            self.assertNotIn('both the monitor and collector depend on GitHub scheduling', html)
             for patch in [{'alertAfter': None}, {'alertAfter': '<script>bad</script>'},
                           {'alertAfter': '2026-11-20T13:18:00Z'},
                           {'alertAfter': '2026-11-20T13:17:00'},
