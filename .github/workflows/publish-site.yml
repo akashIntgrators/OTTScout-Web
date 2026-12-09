@@ -81,13 +81,13 @@ jobs:
               # Recompute the one allowed transformation from the unchanged
               # downloaded snapshot. Neither API imports nor unrelated edits
               # from the general builder can enter the public catalogue here.
-              target.write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
+              target.write_text(json.dumps(result, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
               print(f'Provider snapshot retained; {summary["fallback"]} official fallbacks applied. No provider or TMDB imports ran.')
           else:
-              shutil.copyfile(source, target)
-              if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
-                  raise SystemExit('Staged catalogue differs from the published snapshot')
-              print('Published catalogue preserved byte-for-byte; no provider or TMDB imports ran.')
+              target.write_text(json.dumps(catalog, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+              if json.loads(target.read_text()) != catalog:
+                  raise SystemExit('Staged catalogue values differ from the published snapshot')
+              print('Published catalogue values preserved in compact JSON; no provider or TMDB imports ran.')
           PYCODE
       - name: Configure Pages
         uses: actions/configure-pages@v5

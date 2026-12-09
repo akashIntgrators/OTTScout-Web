@@ -338,7 +338,9 @@ def build(root=ROOT, now=None):
             records = load_records(root, catalog, now=now)
             catalog, _ = apply_official_listings(catalog, records, now)
         catalog = apply_reports(catalog,reports)
-        source.write_text(json.dumps(catalog,ensure_ascii=False),encoding='utf-8')
+        # Installed apps bound the public JSON's character count. Whitespace
+        # must not make an otherwise usable catalogue exceed that limit.
+        source.write_text(json.dumps(catalog,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
         (target / 'data/widget.json').write_bytes(widget_feed(catalog, now))
         titles = catalog['titles']
         updated = escape(catalog.get('updatedAt', 'Unknown'))
@@ -425,7 +427,7 @@ def build(root=ROOT, now=None):
                 rows.append(f'<li>{provider}<p>{escape(names.get(o.get("type"), "Offer unverified"))}{(" · " + escape(o["addon"])) if o.get("addon") else ""}</p><p>Audio: {escape(" · ".join(language_label(v) for v in o["audio"]) or "Unverified")}</p><p>Subtitles: {escape(" · ".join(language_label(v) for v in o.get("subtitles", [])) or "Unverified")}</p>{official_source}{ad}</li>')
             issue_body = f"Title: {t['title']}\nCatalogue ID: {t['id']}\nPage: {BASE + title_path(t)}\nOriginal language listed: {t.get('originalLanguage') or 'Unverified'}\n\nWhat is incorrect?\n\nCorrection and source:\n"
             report_url = correction_link(t, notes=issue_body)
-            report_link = '<p><a href="' + escape(report_url, quote=True) + '" target="_blank" rel="noopener noreferrer">Report incorrect details on GitHub</a> · Public issue; review before submitting. GitHub account required.</p>'
+            report_link = '<p><a href="' + escape(report_url, quote=True) + '" target="_blank" rel="noopener noreferrer">Report incorrect details on GitHub<span class="sr-only"> (opens in a new tab)</span></a> · Public issue; review before submitting. GitHub account required.</p>'
             metadata = t.get('tmdb') or {}
             genres = '<p>Genres (TMDB): ' + escape(' · '.join(metadata.get('genres', [])) or 'Unverified') + '</p>'
             if metadata.get('url') and safe_link(metadata['url']):

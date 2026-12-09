@@ -130,6 +130,7 @@ class DiscoveryBuildTests(unittest.TestCase):
             self.assertIn('Original language: Kannada', movie)
             self.assertIn('/theme.js?v=rail22',movie)
             self.assertIn('Report incorrect details on GitHub', movie)
+            self.assertIn('Report incorrect details on GitHub<span class="sr-only"> (opens in a new tab)</span>', movie)
             self.assertIn('Public issue; review before submitting', movie)
             self.assertIn('/titles/42/', (site/'languages/hindi/index.html').read_text())
             self.assertNotIn('/titles/43/', (site/'languages/hindi/index.html').read_text())

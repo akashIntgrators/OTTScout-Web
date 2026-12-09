@@ -395,6 +395,19 @@ function cardFor(title) {
   if(view==='leaving'&&offers.length)body.append(element('p','Provider-reported end: '+futureDate(offers[0].expiresOn)+' on '+offers[0].platform,'expiry-label'));
   const options = element('details', undefined, 'watch-options');
   const summary=element('summary','Where to watch');summary.append(element('span',' '+title.title,'sr-only'));options.append(summary);
+  // Native details exposes its expanded state. Give an explicit opening a
+  // short outcome as well; restored panels must not create announcements.
+  let watchToggleRequested=false;
+  summary.addEventListener('click',()=>{watchToggleRequested=true;});
+  options.addEventListener('toggle',()=>{
+    if(!watchToggleRequested)return;
+    watchToggleRequested=false;
+    if(!options.open || !$('#catalog').contains(options))return;
+    const services=[...new Set(watchOffers.map(offer=>offer.platform))];
+    announceResults(services.length
+      ? `${title.title} is available on ${services.join(', ')}. Viewing options follow.`
+      : `No viewing options are listed for ${title.title}.`,true);
+  });
   options.append(element('div', 'Original language: ' + formatLanguages(title.originalLanguage ? [title.originalLanguage] : []), 'original-language'));
   if (liveCatalog && view === 'weekly') {
     const added=weeklyAdditionTime(title);
@@ -559,7 +572,7 @@ function renderOptions(kind) {
 function updateSelections() {
   const platformCount=availablePlatforms().filter(name=>selectedPlatforms.has(name)).length;
   $('#platform-summary small').textContent = platformCount === availablePlatforms().length ? 'All' : `${platformCount}`;
-  $('#language-summary small').textContent = selectedLanguages.size === languages.length ? 'All' : `${selectedLanguages.size}`;
+  $('#language-summary small').textContent = selectedLanguages.size === languages.length ? `All ${languages.length} languages` : `${selectedLanguages.size} language${selectedLanguages.size === 1 ? '' : 's'} selected`;
   $('#selection-status').textContent = `${platformCount === availablePlatforms().length ? 'All platforms' : `${platformCount} platform${platformCount === 1 ? '' : 's'}`} · ${selectedLanguages.size === languages.length ? 'All six audio languages' : `${selectedLanguages.size} language${selectedLanguages.size === 1 ? '' : 's'}`}`;
   for (const kind of ['platforms','languages']) {
     const selected = kind === 'platforms' ? selectedPlatforms : selectedLanguages;
@@ -574,7 +587,8 @@ function syncQuickFilters() {
   for(const [kind,options,selected] of [['platform',[...available],selectedPlatforms],['language',languages,selectedLanguages]]){
     const count=options.filter(name=>selected.has(name)).length;
     const all=$('#quick-'+kind+'-all');if(all)all.setAttribute('aria-pressed',kind==='language'?(count===0?'false':count===options.length?'true':'mixed'):(options.length>0&&count===options.length));
-    const status=$('#quick-'+kind+'-status');if(status)status.textContent=count===0?'None selected':count===options.length?`All ${options.length} selected`:`${count} of ${options.length} selected`;
+    const unit=kind==='language'?'languages':'platforms';
+    const status=$('#quick-'+kind+'-status');if(status)status.textContent=count===0?`No ${unit} selected`:count===options.length?`All ${options.length} ${unit} selected`:`${count} of ${options.length} ${unit} selected`;
   }
 }
 function toggleQuickFilter(kind,name) {
