@@ -16,6 +16,9 @@ const DAY = 86400;
 const PAGE_SIZE = 24;
 let titles = sampleTitles;
 let liveCatalog = null;
+let pendingCatalog = null;
+let catalogBootstrapped = false;
+let catalogComposing = false;
 let view = 'weekly';
 let contentType = 'all';
 let weeklyKind = 'all';
@@ -392,6 +395,19 @@ function cardFor(title) {
   if(view==='leaving'&&offers.length)body.append(element('p','Provider-reported end: '+futureDate(offers[0].expiresOn)+' on '+offers[0].platform,'expiry-label'));
   const options = element('details', undefined, 'watch-options');
   const summary=element('summary','Where to watch');summary.append(element('span',' '+title.title,'sr-only'));options.append(summary);
+  // Native details exposes its expanded state. Give an explicit opening a
+  // short outcome as well; restored panels must not create announcements.
+  let watchToggleRequested=false;
+  summary.addEventListener('click',()=>{watchToggleRequested=true;});
+  options.addEventListener('toggle',()=>{
+    if(!watchToggleRequested)return;
+    watchToggleRequested=false;
+    if(!options.open || !$('#catalog').contains(options))return;
+    const services=[...new Set(watchOffers.map(offer=>offer.platform))];
+    announceResults(services.length
+      ? `${title.title} is available on ${services.join(', ')}. Viewing options follow.`
+      : `No viewing options are listed for ${title.title}.`,true);
+  });
   options.append(element('div', 'Original language: ' + formatLanguages(title.originalLanguage ? [title.originalLanguage] : []), 'original-language'));
   if (liveCatalog && view === 'weekly') {
     const added=weeklyAdditionTime(title);
@@ -465,7 +481,8 @@ function activeFilterChips() {
     chips.push(button);
   }
   const brief=items=>items.length ? items.slice(0,2).join(', ')+(items.length>2?` +${items.length-2}`:''):'None';
-  if(selectedPlatforms.size!==availablePlatforms().length)chip('Platforms: '+brief([...selectedPlatforms]),()=>{selectedPlatforms.clear();availablePlatforms().forEach(x=>selectedPlatforms.add(x));persist('ottscout-platforms',selectedPlatforms);});
+  const effectivePlatforms=availablePlatforms().filter(name=>selectedPlatforms.has(name));
+  if(effectivePlatforms.length!==availablePlatforms().length)chip('Platforms: '+brief(effectivePlatforms),()=>{selectedPlatforms.clear();availablePlatforms().forEach(x=>selectedPlatforms.add(x));persist('ottscout-platforms',selectedPlatforms);});
   if(selectedLanguages.size!==languages.length)chip('Watch in: '+brief([...selectedLanguages]),()=>{selectedLanguages.clear();languages.forEach(x=>selectedLanguages.add(x));persist('ottscout-languages',selectedLanguages);});
   if(selectedOriginals!==null)chip('Originally: '+brief([...selectedOriginals]),()=>{selectedOriginals=null;persist('ottscout-originals',['*']);});
   if(selectedGenres!==null)chip('Genres: '+brief([...selectedGenres]),()=>{selectedGenres=null;persist('ottscout-genres',['*']);});
@@ -553,9 +570,10 @@ function renderOptions(kind) {
   }));
 }
 function updateSelections() {
-  $('#platform-summary small').textContent = selectedPlatforms.size === availablePlatforms().length ? 'All' : `${selectedPlatforms.size}`;
-  $('#language-summary small').textContent = selectedLanguages.size === languages.length ? 'All' : `${selectedLanguages.size}`;
-  $('#selection-status').textContent = `${selectedPlatforms.size === availablePlatforms().length ? 'All platforms' : `${selectedPlatforms.size} platform${selectedPlatforms.size === 1 ? '' : 's'}`} · ${selectedLanguages.size === languages.length ? 'All six audio languages' : `${selectedLanguages.size} language${selectedLanguages.size === 1 ? '' : 's'}`}`;
+  const platformCount=availablePlatforms().filter(name=>selectedPlatforms.has(name)).length;
+  $('#platform-summary small').textContent = platformCount === availablePlatforms().length ? 'All' : `${platformCount}`;
+  $('#language-summary small').textContent = selectedLanguages.size === languages.length ? `All ${languages.length} languages` : `${selectedLanguages.size} language${selectedLanguages.size === 1 ? '' : 's'} selected`;
+  $('#selection-status').textContent = `${platformCount === availablePlatforms().length ? 'All platforms' : `${platformCount} platform${platformCount === 1 ? '' : 's'}`} · ${selectedLanguages.size === languages.length ? 'All six audio languages' : `${selectedLanguages.size} language${selectedLanguages.size === 1 ? '' : 's'}`}`;
   for (const kind of ['platforms','languages']) {
     const selected = kind === 'platforms' ? selectedPlatforms : selectedLanguages;
     document.querySelectorAll(`#${kind} input`).forEach(input => { input.checked = selected.has(input.value); });
@@ -569,7 +587,8 @@ function syncQuickFilters() {
   for(const [kind,options,selected] of [['platform',[...available],selectedPlatforms],['language',languages,selectedLanguages]]){
     const count=options.filter(name=>selected.has(name)).length;
     const all=$('#quick-'+kind+'-all');if(all)all.setAttribute('aria-pressed',kind==='language'?(count===0?'false':count===options.length?'true':'mixed'):(options.length>0&&count===options.length));
-    const status=$('#quick-'+kind+'-status');if(status)status.textContent=count===0?'None selected':count===options.length?`All ${options.length} selected`:`${count} of ${options.length} selected`;
+    const unit=kind==='language'?'languages':'platforms';
+    const status=$('#quick-'+kind+'-status');if(status)status.textContent=count===0?`No ${unit} selected`:count===options.length?`All ${options.length} ${unit} selected`:`${count} of ${options.length} ${unit} selected`;
   }
 }
 function toggleQuickFilter(kind,name) {
@@ -768,7 +787,7 @@ function pickRandomTitle() {
   chooseSuggestion(choice);
   announceResults('Random pick: '+choice.title+'. Your platform, language and other filters are retained.',true);
 }
-function render(actionMessage = '') {
+function render(actionMessage = '', {announce = true} = {}) {
   activeFilterChips();syncQuickFilters();
   const found=filteredTitles();
   found.sort((a,b) => view === 'weekly' ? (weeklyAdditionTime(b)||0)-(weeklyAdditionTime(a)||0)||a.title.localeCompare(b.title)
@@ -800,7 +819,7 @@ function render(actionMessage = '') {
   $('#load-more').textContent = `Show ${Math.min(PAGE_SIZE, Math.max(0,found.length-visibleLimit))} more titles`;
   const resultMessage=weekly?weekly.description():`${{discover:'Discover',watchlist:'Watchlist',leaving:'Leaving soon'}[view]}: ${found.length} ${found.length===1?'title matches':'titles match'}. ${Math.min(visibleLimit,found.length)} shown.${audioDescriptionOnly?' Only provider-reported description languages matching Watch in are included; India playback is unverified.':''}`;
   if(actionMessage) announceResults(actionMessage, true, resultMessage);
-  else announceResults(resultMessage);
+  else if(announce) announceResults(resultMessage);
 }
 function resetFilters() {
   selectedPlatforms.clear(); availablePlatforms().forEach(name=>selectedPlatforms.add(name));
@@ -895,6 +914,104 @@ function applyAccountWatchlistState(state) {
     if(button&&!button.disabled)button.focus();
   }
 }
+
+function catalogCheckTime(data) {
+  const check=data?.latestNewCheck;
+  const iso=value=>typeof value==='string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? Date.parse(value)/1000 : NaN;
+  const checked=iso(check?.checkedAt),start=iso(check?.from),end=iso(check?.to);
+  const oldest=iso(check?.oldestEventAt),newest=iso(check?.newestEventAt),events=check?.events;
+  // Optional monitoring must be a coherent bounded provider check before it
+  // can order snapshots. Download/generated times are not source evidence.
+  if(!check || !Number.isFinite(checked) || !(start>0) || end!==checked || end-start!==48*3600 || checked>Date.now()/1000 ||
+    typeof check.hasMore!=='boolean' || !Number.isInteger(events) || events<0 || events>25 ||
+    check.order!=='desc' || check.pages!==1 || check.scope!=='last48h' ||
+    (events===0 ? check.oldestEventAt!==null || check.newestEventAt!==null : !(start<=oldest && oldest<=newest && newest<=end))) return null;
+  return checked;
+}
+function validateCatalog(data,previous=null) {
+  if(!data || data.schemaVersion!==1 || data.mode!=='live' || !Array.isArray(data.titles) ||
+    !Number.isFinite(Date.parse(data.updatedAt)) || Date.parse(data.updatedAt)>Date.now()+300000 || !Array.isArray(data.missingPlatforms)) throw new Error('Invalid catalog');
+  if(previous){
+    const complete=Date.parse(data.updatedAt),oldComplete=Date.parse(previous.updatedAt);
+    const checked=catalogCheckTime(data),oldChecked=catalogCheckTime(previous);
+    if(complete<oldComplete || (complete===oldComplete && oldChecked!==null && (checked===null || checked<oldChecked))) throw new Error('Older catalog snapshot');
+  }
+  const ids=new Set();
+  for(const title of data.titles){
+    if(!title || typeof title.id!=='string' || !title.id.startsWith('motn:') || ids.has(title.id) ||
+      typeof title.title!=='string' || !['Movie','Series'].includes(title.type) ||
+      !Array.isArray(title.offers) || !Array.isArray(title.weeklyPlatforms) || !Number.isFinite(title.lastCheckedAt)) throw new Error('Invalid title');
+    ids.add(title.id);
+    if(title.tmdb && (!Array.isArray(title.tmdb.genres)||!title.tmdb.genres.every(g=>typeof g==='string'))) throw new Error('Invalid genres');
+    if(title.originalLanguage!=null && typeof title.originalLanguage!=='string') throw new Error('Invalid original language');
+    if(title.weeklyEvents!==undefined && (!Array.isArray(title.weeklyEvents) || title.weeklyEvents.some(event=>!event || !platforms.includes(event.platform) || !Number.isFinite(event.addedAt)))) throw new Error('Invalid addition history');
+    for(const offer of title.offers) if(!offer || !platforms.includes(offer.platform) || !Array.isArray(offer.audio) || !offer.audio.every(x=>typeof x==='string') || !Array.isArray(offer.subtitles) || !offer.subtitles.every(x=>typeof x==='string')) throw new Error('Invalid offer');
+  }
+}
+function catalogInteractionActive() {
+  if(document.visibilityState==='hidden' || catalogComposing || $('#account-dialog')?.open || $('#report-dialog')?.open) return true;
+  if(!$('#search-suggestions').hidden) return true;
+  const focused=document.activeElement;
+  // Wait for interaction to finish instead of removing a focused control.
+  return ['#catalog','#active-filters','#platforms','#genres','#originals','#recommendation'].some(selector=>$(selector)?.contains(focused));
+}
+function finishCatalogBootstrap() {
+  if(catalogBootstrapped)return;
+  catalogBootstrapped=true;
+  $('#catalog-section').dataset.ready='true';
+  $('#catalog-loading').hidden=true;
+  $('#search').disabled=false;$('#search').placeholder='Search a movie or series…';
+  document.dispatchEvent(new Event('ottscout:ready'));
+}
+function applyPendingCatalog() {
+  if(!pendingCatalog || catalogInteractionActive())return;
+  const initial=!liveCatalog;
+  const cards=[...document.querySelectorAll('#catalog .card')];
+  const openOptions=new Set(cards.filter(card=>card.querySelector('.watch-options')?.open).map(card=>card.dataset.titleId));
+  const anchor=cards.find(card=>{const box=card.getBoundingClientRect();return box.bottom>0 && box.top<window.innerHeight;});
+  const anchorTop=anchor?.getBoundingClientRect().top;
+  liveCatalog=pendingCatalog;titles=liveCatalog.titles;pendingCatalog=null;
+  // Startup keeps the existing availability policy. Later snapshots retain the
+  // user's choices, including a platform that is temporarily unavailable.
+  if(initial)for(const name of selectedPlatforms)if(!availablePlatforms().includes(name))selectedPlatforms.delete(name);
+  renderGenres();renderOriginals();renderOptions('platforms');updateSelections();
+  render('',{announce:initial});
+  const updatedCards=[...document.querySelectorAll('#catalog .card')];
+  updatedCards.forEach(card=>{const options=card.querySelector('.watch-options');if(options && openOptions.has(card.dataset.titleId))options.open=true;});
+  if(anchor){
+    const replacement=updatedCards.find(card=>card.dataset.titleId===anchor.dataset.titleId);
+    if(replacement)window.scrollBy(0,replacement.getBoundingClientRect().top-anchorTop);
+  }
+  finishCatalogBootstrap();
+  recommendationReceiver?.refresh({focus:initial});
+}
+function startCatalogRefresh() {
+  const failed=()=>{
+    $('#catalog-status').textContent=liveCatalog || pendingCatalog
+      ? 'The latest refresh could not complete. Your last loaded catalogue is still available; we’ll retry automatically.'
+      : 'Sample preview · Live catalog unavailable. Titles and streaming details below are illustrative.';
+    $('#catalog-status').hidden=false;
+    if(!catalogBootstrapped && !pendingCatalog){render();finishCatalogBootstrap();}
+  };
+  if(typeof globalThis.OTTScoutPublicRefresh?.create!=='function'){failed();return null;}
+  const refresh=OTTScoutPublicRefresh.create({
+    url:'data/catalog.json',validate:validateCatalog,
+    onData(data){
+      $('#catalog-status').hidden=true;
+      if(data!==liveCatalog)pendingCatalog=data;
+      applyPendingCatalog();
+    },
+    onError:failed,
+    onTick:applyPendingCatalog,
+  });
+  const settle=()=>queueMicrotask(applyPendingCatalog);
+  document.addEventListener('focusout',settle);
+  document.addEventListener('click',settle);
+  document.addEventListener('close',settle,true);
+  $('#search').addEventListener('compositionstart',()=>{catalogComposing=true;});
+  $('#search').addEventListener('compositionend',()=>{catalogComposing=false;settle();});
+  return refresh;
+}
 for (const kind of ['platforms','languages']) renderOptions(kind);
 if(new URL(window.location.href).searchParams.get('audio-description')==='reported'){audioDescriptionOnly=true;view='discover';}
 updateSelections();
@@ -947,44 +1064,14 @@ setupFilterMenus(menus);
 document.addEventListener('keydown',event=>handleGlobalKeydown(event,menus));
 setView(view);
 
-async function loadCatalog() {
-  try {
-    const response=await fetch('data/catalog.json',{cache:'no-store'});
-    if(!response.ok)throw new Error('No live snapshot');
-    const data=await response.json();
-    if(data.schemaVersion!==1||data.mode!=='live'||!Array.isArray(data.titles)||!Number.isFinite(Date.parse(data.updatedAt))||!Array.isArray(data.missingPlatforms))throw new Error('Invalid catalog');
-    for(const title of data.titles){
-      if(title.tmdb && (!Array.isArray(title.tmdb.genres)||!title.tmdb.genres.every(g=>typeof g==='string')))throw new Error('Invalid genres');
-      if(title.originalLanguage != null && typeof title.originalLanguage !== 'string')throw new Error('Invalid original language');
-      if(title.weeklyEvents !== undefined && (!Array.isArray(title.weeklyEvents) || title.weeklyEvents.some(event => !event || !platforms.includes(event.platform) || !Number.isFinite(event.addedAt))))throw new Error('Invalid addition history');
-      if(typeof title.id!=='string'||!title.id.startsWith('motn:')||typeof title.title!=='string'||!['Movie','Series'].includes(title.type)||!Array.isArray(title.offers)||!Array.isArray(title.weeklyPlatforms)||!Number.isFinite(title.lastCheckedAt))throw new Error('Invalid title');
-      for(const offer of title.offers)if(!platforms.includes(offer.platform)||!Array.isArray(offer.audio)||!offer.audio.every(x=>typeof x==='string')||!Array.isArray(offer.subtitles)||!offer.subtitles.every(x=>typeof x==='string'))throw new Error('Invalid offer');
-    }
-    liveCatalog=data;titles=data.titles;
-    for (const p of selectedPlatforms) if (!availablePlatforms().includes(p)) selectedPlatforms.delete(p);
-    renderGenres();renderOriginals();
-    $('#catalog-status').hidden=true;
-    renderOptions('platforms');updateSelections();render();
-  } catch {
-    $('#catalog-status').textContent='Sample preview · Live catalog unavailable. Titles and streaming details below are illustrative.';
-    $('#catalog-status').hidden=false;
-  } finally {
-    $('#catalog-section').dataset.ready='true';
-    $('#catalog-loading').hidden=true;
-    $('#search').disabled=false;$('#search').placeholder='Search a movie or series…';
-    render();
-    if(document.activeElement===$('#search'))renderSuggestions();
-    document.dispatchEvent(new Event('ottscout:ready'));
-  }
-}
-loadCatalog();
+startCatalogRefresh();
 
 // A shared recommendation is reviewed separately from the receiver's filters.
 // No sender identity or account ID is accepted from the URL.
 async function setupRecommendationReceiver() {
   if (!new URL(window.location.href).searchParams.has('recommend') || !$('#recommendation')) return;
   try {
-    const {mountRecommendation}=await import('./web/recommendation-links.js?v=share1');
+    const {mountRecommendation}=await import('./web/recommendation-links.js?v=share2');
     const currentState=()=>{
       const state=window.OTTScoutAccount?.state();
       const pending=!state || !(state.ids instanceof Set) || (!state.uid && !state.ready);

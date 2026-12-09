@@ -56,7 +56,7 @@ export function mountRecommendation(root, ports) {
     notice = message; noticeError = error;
     feedback.setAttribute('role',error ? 'alert' : 'status'); feedback.textContent = message;
   }
-  function refresh() {
+  function refresh({focus = true} = {}) {
     if (closed) return;
     const resolved = resolveRecommendation(request,ports.getCatalogue());
     root.hidden = false;
@@ -90,7 +90,7 @@ export function mountRecommendation(root, ports) {
     if (!focused) {
       focused = true;
       const doc = root.ownerDocument;
-      if (doc.activeElement === doc.body) title.focus();
+      if (focus && doc.activeElement === doc.body) title.focus();
     }
   }
   approve.onclick = async () => {

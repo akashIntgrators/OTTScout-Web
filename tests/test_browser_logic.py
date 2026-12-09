@@ -3,6 +3,9 @@ from pathlib import Path
 import unittest
 
 class BrowserFilterTests(unittest.TestCase):
+    def test_public_catalogue_refresh(self):
+        subprocess.run(['node', '--test', 'tests/public_refresh.cjs', 'tests/catalogue_refresh.cjs'], cwd=Path(__file__).resolve().parents[1], check=True)
+
     def test_provider_ratings(self):
         subprocess.run(['node', 'tests/provider_ratings.cjs'], cwd=Path(__file__).resolve().parents[1], check=True)
 

@@ -10,6 +10,7 @@ class Node {
   replaceChildren(...nodes) { this.children=[];this.append(...nodes); }
   setAttribute(name,value) { this.attributes[name]=String(value); }
   removeAttribute(name) { delete this.attributes[name]; }
+  addEventListener() {} // This fixture checks rendered rating content only.
 }
 const document = {
   createElement: tag => new Node(tag),
