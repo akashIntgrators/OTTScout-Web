@@ -64,20 +64,20 @@ class BudgetTests(unittest.TestCase):
                             [(at, '/fixture', statuses[index % len(statuses)]) for index in range(count)])
         self.db.commit()
 
-    def prepared_catalogue(self):
-        sync.set_meta(self.db, 'pilot_started', NOW - 90 * sync.DAY)
-        sync.set_meta(self.db, 'coverage', {'mapping': self.mapping, 'checkedAt': NOW, 'missing': []})
-        sync.set_meta(self.db, 'baseline_started', NOW - sync.DAY)
-        sync.set_meta(self.db, 'baseline_complete', NOW - sync.DAY)
+    def prepared_catalogue(self, at=NOW):
+        sync.set_meta(self.db, 'pilot_started', at - 90 * sync.DAY)
+        sync.set_meta(self.db, 'coverage', {'mapping': self.mapping, 'checkedAt': at, 'missing': []})
+        sync.set_meta(self.db, 'baseline_started', at - sync.DAY)
+        sync.set_meta(self.db, 'baseline_complete', at - sync.DAY)
         sync.set_meta(self.db, 'baseline_done', [service + ':' + kind for service in self.mapping.values()
                                                for kind in ('movie', 'series')])
         sync.set_meta(self.db, 'recent_backfill_v1', {'complete': True, 'pages': 1})
         for kind in ('new', 'updated', 'removed'):
-            sync.set_meta(self.db, 'watermark:' + kind, NOW)
+            sync.set_meta(self.db, 'watermark:' + kind, at)
         # This fixture represents a fully checked current slot. Individual head
         # scan tests explicitly remove/age this independent checkpoint.
-        sync.set_meta(self.db, sync.LATEST_NEW_ATTEMPT_KEY, {'at':NOW})
-        sync.set_meta(self.db, 'last_success', NOW)
+        sync.set_meta(self.db, sync.LATEST_NEW_ATTEMPT_KEY, {'at':at})
+        sync.set_meta(self.db, 'last_success', at)
         self.db.commit()
 
     def reply(self, request, **kwargs):
@@ -603,7 +603,8 @@ class BudgetTests(unittest.TestCase):
     def test_reserve_tier_does_not_downgrade_after_spending_and_unlock_protected_requests(self):
         at=epoch('2026-11-20T17:00:00+00:00');self.attempts(at-1,377)
         with patch.object(sync.time,'time',return_value=at),patch.object(sync,'urlopen',return_value=Response({})) as network:
-            sync.Client(self.db,'fixture-not-a-key').get('/changes',{'change_type':'new'})
+            sync.Client(self.db,'fixture-not-a-key').get('/changes',{'change_type':'new'},
+                request_checkpoint=(sync.LATEST_NEW_ATTEMPT_KEY,{'at':at}))
             budget=sync.request_budget(self.db,at)
             self.assertEqual((budget['requestsRemaining'],budget['plannedPerFutureDay'],budget['protectedFutureRequests']),(22,2,22))
             with self.assertRaises(sync.BudgetReached):sync.Client(self.db,'fixture-not-a-key').get('/changes',{'change_type':'new'})
@@ -645,7 +646,8 @@ class BudgetTests(unittest.TestCase):
 
     def test_adaptive_failed_attempts_count_before_io_and_restarts_cannot_spend_a_seventh_daily_request(self):
         at=epoch('2026-11-20T17:00:00+00:00');self.attempts(at-1,374)
-        sync.set_meta(self.db,'new_release_attempts_v2',{'utcDay':at//sync.DAY,'attempts':2});self.db.commit()
+        sync.set_meta(self.db,'new_release_attempts_v2',{'utcDay':at//sync.DAY,'attempts':2})
+        sync.set_meta(self.db,sync.LATEST_NEW_ATTEMPT_KEY,{'at':at});self.db.commit()
         with patch.object(sync.time,'time',return_value=at),patch.object(sync,'urlopen',side_effect=URLError('offline')) as network:
             for _ in range(4):
                 with self.assertRaises(sync.SyncError):sync.Client(self.db,'fixture-not-a-key').get('/changes',{'change_type':'new'})
@@ -750,6 +752,154 @@ class BudgetTests(unittest.TestCase):
         self.assertFalse(sync.change_feed_due(self.db,'new',epoch('2026-11-04T07:00:00+00:00'),True))
         self.assertTrue(sync.change_feed_due(self.db,'new',epoch('2026-11-04T12:40:00+00:00'),True))
         self.assertEqual(sync.report(self.db,NOW)['newCheckHours'],6)
+
+    def prepared_december_backlog(self, at, used=276):
+        self.prepared_catalogue(at)
+        self.attempts((at//sync.DAY)*sync.DAY-1,used)
+        for kind in ('new','updated','removed'):
+            sync.set_meta(self.db,'watermark:'+kind,at-sync.DAY)
+        sync.set_meta(self.db,'last_success',at-sync.DAY)
+        sync.set_meta(self.db,sync.LATEST_NEW_ATTEMPT_KEY,{'at':at-6*3600})
+        saved=self.pending('new',at,pages=14)
+        self.db.commit()
+        return saved
+
+    def test_december_276_to_284_transition_cannot_spend_later_heads_and_rollover_keeps_four_slots(self):
+        at=epoch('2026-12-20T01:54:28+00:00')
+        pending=self.prepared_december_backlog(at)
+        calls=[]
+        def reply(request,**kwargs):
+            parsed=urlparse(request.full_url)
+            params={key:values[0] for key,values in parse_qs(parsed.query).items()}
+            calls.append((int(sync.time.time()),parsed.path,params))
+            self.assertTrue(parsed.path.endswith('/changes'))
+            return Response({'shows':{},'changes':[],'hasMore':True,'nextCursor':'page-'+str(len(calls))})
+        # Include the observed first slot's scheduler jitter, every subsequent
+        # slot, and the following UTC day. Descending and old queries never end.
+        times=[at]+[epoch('2026-12-20T00:17:00+00:00')+hour*3600 for hour in (6,12,18,24,30,36,42)]
+        def collect(client,current):
+            try:
+                return sync.sync(self.db,client,current)
+            except sync.BudgetReached:
+                # Like the real collector wrapper, retain committed paid pages
+                # when an optional lane reaches the guard; no extra I/O occurs.
+                self.db.rollback()
+                return 0
+        with patch.dict(os.environ,{'CATALOG_BACKFILL_PAGES':'0'},clear=True),patch.object(sync,'urlopen',side_effect=reply):
+            for index,current in enumerate(times):
+                with self.subTest(slot=current),patch.object(sync.time,'time',return_value=current):
+                    budget_before=sync.request_budget(self.db,current)
+                    client=sync.Client(self.db,'fixture-not-a-key')
+                    self.assertEqual(collect(client,current),0)
+                    self.assertLessEqual(client.calls,3)
+                    slot_calls=[params for checked,_,params in calls if checked==current]
+                    self.assertEqual((slot_calls[0]['order_direction'],slot_calls[0].get('cursor')),('desc',None))
+                    self.assertEqual(sum(params.get('cursor') is None and params['order_direction']=='desc' for params in slot_calls),1)
+                    self.assertLessEqual(sync.new_feed_requests_today(self.db,current),6)
+                    before_repeat=len(calls)
+                    self.assertEqual(collect(sync.Client(self.db,'fixture-not-a-key'),current),0)
+                    self.assertEqual(len(calls),before_repeat)
+                    if index==0:
+                        # The old algorithm spent eight NEW requests here,
+                        # crossing 276->284 and exhausting the six-attempt day.
+                        self.assertEqual((budget_before['requestsUsed'],client.calls),(276,3))
+                        guarded=sync.request_budget(self.db,current)
+                        self.assertFalse(guarded['conservationMode'])
+                        self.assertEqual((guarded['reservedHeadRequestsToday'],guarded['newBacklogRequestsAvailableToday']),(3,0))
+                        # Also exercise a real mode crossing caused by already
+                        # charged other work: later heads stay protected.
+                        self.attempts(current,5,(0,200,503))
+                        crossed=sync.request_budget(self.db,current)
+                        self.assertEqual((crossed['requestsUsed'],crossed['conservationMode']),(284,True))
+                    if index in (3,7):
+                        self.assertEqual(sync.new_feed_requests_today(self.db,current),6)
+                    if index==4:
+                        self.assertFalse(budget_before['conservationMode'],'UTC rollover must not switch off the daily head reservation')
+        heads=[checked for checked,_,params in calls if params['order_direction']=='desc' and 'cursor' not in params]
+        self.assertEqual(heads,times)
+        resumed=sync.get_meta(self.db,'change_window_v2:new')
+        self.assertEqual((resumed['from'],resumed['to'],resumed['mapping']),(pending['from'],pending['to'],pending['mapping']))
+        self.assertEqual(resumed['pages'],pending['pages']+2,'Spare catch-up continues its saved cursor instead of discarding it')
+        self.assertEqual(sync.get_meta(self.db,'watermark:new'),at-sync.DAY)
+        self.assertEqual(sync.request_budget(self.db,times[-1])['requestsUsed'],293)
+
+    def test_existing_eight_attempt_day_stays_blocked_until_next_utc_day_without_counter_reset(self):
+        at=epoch('2026-12-20T01:54:28+00:00')
+        self.prepared_december_backlog(at)
+        self.attempts(at,8,(0,200,503))
+        sync.set_meta(self.db,'new_release_attempts_v2',{'utcDay':at//sync.DAY,'attempts':8})
+        sync.set_meta(self.db,sync.LATEST_NEW_ATTEMPT_KEY,{'at':at});self.db.commit()
+        for later in (at,epoch('2026-12-20T18:17:00+00:00'),epoch('2026-12-20T23:59:59+00:00')):
+            with self.subTest(at=later),patch.object(sync.time,'time',return_value=later),patch.object(sync,'urlopen') as network:
+                self.assertFalse(sync.latest_new_due(self.db,later))
+                self.assertEqual(sync.sync(self.db,sync.Client(self.db,'fixture-not-a-key'),later),0)
+                network.assert_not_called()
+                self.assertEqual(sync.get_meta(self.db,'new_release_attempts_v2')['attempts'],8)
+        tomorrow=epoch('2026-12-21T00:00:00+00:00')
+        self.assertTrue(sync.latest_new_due(self.db,tomorrow),'First newly eligible guard slot is 05:30 IST')
+        with patch.object(sync.time,'time',return_value=tomorrow),patch.object(sync,'urlopen',return_value=Response({'shows':{},'changes':[],'hasMore':False})) as network:
+            self.assertEqual(sync.sync_latest_new(self.db,sync.Client(self.db,'fixture-not-a-key'),self.mapping,tomorrow),0)
+            self.assertEqual(network.call_count,1)
+        self.assertEqual((sync.request_budget(self.db,tomorrow)['requestsUsed'],sync.new_feed_requests_today(self.db,tomorrow)),(285,1))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM requests').fetchone()[0],285)
+
+    def test_normal_mode_failed_heads_and_catchup_preserve_four_slots_and_count_before_io(self):
+        at=epoch('2026-12-20T00:17:00+00:00')
+        self.prepared_december_backlog(at)
+        with patch.object(sync,'urlopen',side_effect=URLError('offline')) as network:
+            for offset in (0,6,12,18):
+                current=at+offset*3600
+                with patch.object(sync.time,'time',return_value=current):
+                    with self.assertRaises(sync.SyncError):
+                        sync.sync_latest_new(self.db,sync.Client(self.db,'fixture-not-a-key'),self.mapping,current)
+                    self.assertFalse(sync.latest_new_due(self.db,current),'Failed charged heads own their slot; no automatic retry')
+                    if offset==0:
+                        for _ in range(2):
+                            with self.assertRaises(sync.SyncError):
+                                sync.Client(self.db,'fixture-not-a-key').get('/changes',{'change_type':'new'})
+                    before=network.call_count
+                    with self.assertRaises(sync.BudgetReached):
+                        sync.Client(self.db,'fixture-not-a-key').get('/changes',{'change_type':'new'})
+                    self.assertEqual(network.call_count,before)
+        self.assertEqual(network.call_count,6)
+        self.assertEqual((sync.request_budget(self.db,at+18*3600)['requestsUsed'],sync.new_feed_requests_today(self.db,at)),(282,6))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM requests WHERE status=0').fetchone()[0],6)
+        self.assertIsNone(sync.get_meta(self.db,sync.LATEST_NEW_CHECK_KEY),'Failed head attempts never invent a successful source check')
+        self.assertEqual(sync.get_meta(self.db,'watermark:new'),at-sync.DAY)
+        self.assertEqual(sync.get_meta(self.db,'last_success'),at-sync.DAY)
+        self.assertTrue(sync.latest_new_due(self.db,at+sync.DAY))
+
+    def test_incomplete_baseline_cannot_take_the_due_head_run_or_erase_its_saved_tasks(self):
+        at=epoch('2026-12-20T01:54:28+00:00')
+        self.prepared_december_backlog(at)
+        tasks=['netflix:movie']
+        sync.set_meta(self.db,'baseline_done',tasks);sync.set_meta(self.db,'baseline_complete',None);self.db.commit()
+        seen=[]
+        def reply(request,**kwargs):
+            parsed=urlparse(request.full_url);params={key:values[0] for key,values in parse_qs(parsed.query).items()}
+            seen.append((parsed.path,params))
+            self.assertTrue(parsed.path.endswith('/changes'))
+            return Response({'shows':{},'changes':[],'hasMore':True,'nextCursor':'page-'+str(len(seen))})
+        with patch.object(sync.time,'time',return_value=at),patch.object(sync,'urlopen',side_effect=reply):
+            client=sync.Client(self.db,'fixture-not-a-key')
+            with self.assertRaises(sync.BudgetReached):
+                sync.sync(self.db,client,at)
+        self.assertEqual((seen[0][1]['order_direction'],seen[0][1].get('cursor')),('desc',None))
+        self.assertEqual(sync.get_meta(self.db,'baseline_done'),tasks)
+        self.assertIsNone(sync.get_meta(self.db,'baseline_complete'))
+        self.assertEqual((client.calls,sync.request_budget(self.db,at)['reservedHeadRequestsToday']),(3,3))
+
+    def test_low_remaining_capacity_keeps_the_only_current_head_ahead_of_old_pagination(self):
+        at=epoch('2026-12-20T00:17:00+00:00')
+        pending=self.prepared_december_backlog(at,used=398)
+        before=sync.request_budget(self.db,at)
+        self.assertEqual((before['plannedPerFutureDay'],before['newFeedRequestsRemainingToday'],before['reservedHeadRequestsToday'],before['newBacklogRequestsAvailableToday']),(0,1,1,0))
+        with patch.object(sync.time,'time',return_value=at),patch.object(sync,'urlopen',return_value=Response({'shows':{},'changes':[],'hasMore':False})) as network:
+            client=sync.Client(self.db,'fixture-not-a-key')
+            self.assertEqual(sync.sync(self.db,client,at),0)
+            self.assertEqual(network.call_count,1)
+        self.assertEqual(sync.get_meta(self.db,'change_window_v2:new'),pending)
+        self.assertEqual((sync.request_budget(self.db,at)['requestsUsed'],sync.request_budget(self.db,at)['requestsRemaining']),(399,1))
 
 
 if __name__ == '__main__':

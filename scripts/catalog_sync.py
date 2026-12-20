@@ -123,27 +123,39 @@ def request_budget(db, now, monthly_limit=MONTHLY_REQUEST_CAP):
         emergency = min(1, remaining) if future_days else 0
         protected = max(emergency, remaining-1)
     available = max(0, min(daily_limit-new_attempts, remaining-protected))
-    interval = 6*3600 if planned >= 4 else 12*3600 if planned >= 2 else DAY
+    interval = 6*3600 if not conserving or planned >= 4 else 12*3600 if planned >= 2 else DAY
     attempted = get_meta(db, LATEST_NEW_ATTEMPT_KEY)
-    current_head_known = (isinstance(attempted, dict) and type(attempted.get('at')) is int
-                          and 0 < attempted['at'] <= now and attempted['at']//interval == now//interval)
-    future_head_slots = DAY//interval - (now % DAY)//interval - 1 if conserving and current_head_known else 0
-    reserved_heads = min(available, future_head_slots)
+    # Match latest_new_due's legacy-watermark fallback without inventing a new
+    # checkpoint. Reserve a due current head too: direct/resumed catch-up must
+    # not consume it before sync_latest_new gets its turn.
+    previous_head = None
+    if isinstance(attempted, dict):
+        previous_head = attempted.get('at')
+    elif attempted is None:
+        previous_head = get_meta(db, 'watermark:new')
+    current_head_known = (type(previous_head) is int and 0 < previous_head <= now
+                          and previous_head//interval == now//interval)
+    future_head_slots = DAY//interval - (now % DAY)//interval - 1
+    # This reservation and the shared daily ceiling apply BEFORE conservation,
+    # not just after remaining crosses the bulk-import reserve. Otherwise a
+    # normal-mode batch can spend eight NEW pages, enter a six-attempt day, and
+    # prevent every later head despite an affordable four-check daily plan.
+    reserved_heads = min(available, future_head_slots + int(not current_head_known))
     backlog = any(bool(get_meta(db, key)) for key in ('change_window_v2:new', RECENT_NEW_SCAN_KEY, RECENT_NEW_SEED_KEY))
     return {'monthlyLimit': limit, 'requestsUsed': used, 'requestsRemaining': remaining,
             'evaluatedAt': now, 'newCheckIntervalSeconds': interval if conserving else 6*3600,
             'freshnessReserve': reserve, 'backfillAvailable': 0 if backlog else max(0, remaining-reserve),
             'headroom': BACKFILL_HEADROOM, 'maintenanceRequestsPerDay': MAINTENANCE_REQUESTS_PER_DAY,
-            'conservationMode': conserving, 'newFeedDailyLimit': daily_limit if conserving else None,
+            'conservationMode': conserving, 'newFeedDailyLimit': daily_limit,
             'newFeedRequestsToday': new_attempts,
-            'newFeedRequestsRemainingToday': available if conserving else None,
+            'newFeedRequestsRemainingToday': available,
             'protectedFutureDays': future_days, 'protectedFutureDailyTarget': FRESH_NEW_REQUESTS_PER_DAY,
             'plannedPerFutureDay': planned, 'protectedFutureRequests': protected,
             'emergencyReserve': emergency, 'catchupDailyLimit': CONSERVATION_CATCHUP_REQUESTS_PER_DAY,
             'capacityInsufficient': conserving and planned < FRESH_NEW_REQUESTS_PER_DAY,
-            'freshRequestsAvailableToday': available if conserving else None, 'newFeedBacklog': backlog,
+            'freshRequestsAvailableToday': available, 'newFeedBacklog': backlog,
             'futureHeadChecksToday': future_head_slots, 'reservedHeadRequestsToday': reserved_heads,
-            'newBacklogRequestsAvailableToday': max(0, available-reserved_heads) if conserving else None}
+            'newBacklogRequestsAvailableToday': max(0, available-reserved_heads)}
 
 def new_check_interval(db, now, monthly_limit=MONTHLY_REQUEST_CAP):
     budget = request_budget(db, now, monthly_limit)
@@ -152,7 +164,7 @@ def new_check_interval(db, now, monthly_limit=MONTHLY_REQUEST_CAP):
     return 12*3600 if budget['plannedPerFutureDay'] >= 2 else DAY
 
 def change_feed_due(db, kind, now, conservation=False, monthly_limit=MONTHLY_REQUEST_CAP):
-    if conservation and (kind != 'new' or request_budget(db, now, monthly_limit)['newFeedRequestsRemainingToday'] <= 0):
+    if (kind == 'new' and request_budget(db, now, monthly_limit)['newFeedRequestsRemainingToday'] <= 0) or (conservation and kind != 'new'):
         return False
     # Resume interrupted windows immediately; their saved query may be older than
     # the normal cadence. Daily maintenance preserves quota for older titles.
@@ -303,13 +315,12 @@ class Client:
             raise BudgetReached('Fresh-addition backlog takes priority; maintenance and older imports deferred')
         if budget['conservationMode'] and (endpoint == '/shows/search/filters' or (endpoint == '/changes' and not fresh_request)):
             raise BudgetReached('Quota conservation: maintenance and older imports deferred')
-        if fresh_request and budget['conservationMode'] and budget['newFeedRequestsRemainingToday'] <= 0:
-            raise BudgetReached('Quota conservation: protected future allowance or daily limit reached; resume next UTC day')
+        if fresh_request and budget['newFeedRequestsRemainingToday'] <= 0:
+            raise BudgetReached('Fresh-request guard: protected future allowance or daily limit reached; resume next UTC day')
         head_request = (endpoint == '/changes' and fresh_request and request_checkpoint is not None
                         and request_checkpoint[0] == LATEST_NEW_ATTEMPT_KEY)
-        if (endpoint == '/changes' and fresh_request and not head_request
-                and budget['conservationMode'] and budget['newBacklogRequestsAvailableToday'] <= 0):
-            raise BudgetReached('Quota conservation: remaining requests reserved for later newest-first checks today')
+        if (fresh_request and not head_request and budget['newBacklogRequestsAvailableToday'] <= 0):
+            raise BudgetReached('Fresh-request guard: remaining requests reserved for due or later newest-first checks today')
         # Count and commit before sending, including network failures and malformed responses.
         row = self.db.execute('INSERT INTO requests(at,endpoint,status) VALUES (?,?,0)', (now, endpoint))
         request_id = row.lastrowid
@@ -546,7 +557,7 @@ def record_new_publication(db, now, pages, changed, recovered=False):
 
 def latest_new_due(db, now, monthly_limit=MONTHLY_REQUEST_CAP):
     budget = request_budget(db, now, monthly_limit)
-    if budget['requestsRemaining'] <= 0 or (budget['conservationMode'] and budget['newFeedRequestsRemainingToday'] <= 0):
+    if budget['requestsRemaining'] <= 0 or budget['newFeedRequestsRemainingToday'] <= 0:
         return False
     attempted = get_meta(db, LATEST_NEW_ATTEMPT_KEY)
     if attempted is not None and (not isinstance(attempted, dict) or type(attempted.get('at')) is not int or not 0 < attempted['at'] <= now):
@@ -722,8 +733,7 @@ def sync_recent_new(db, client, now, max_pages=RECENT_NEW_CONTINUATION_PAGES):
             break
         budget = request_budget(db, now, getattr(client, 'monthly_limit', MONTHLY_REQUEST_CAP))
         available = min(budget['requestsRemaining'], max(0, getattr(client, 'run_limit', RUN_REQUEST_CAP)-getattr(client, 'calls', 0)))
-        if budget['conservationMode']:
-            available = min(available, budget['newBacklogRequestsAvailableToday'])
+        available = min(available, budget['newBacklogRequestsAvailableToday'])
         old_pending = bool(get_meta(db, 'change_window_v2:new'))
         if available <= 0:
             break
@@ -869,7 +879,7 @@ def sync_change_feed(db, client, mapping, kind, started, now):
     mapping = state.get('mapping', mapping)
     while True:
         budget = request_budget(db, now, getattr(client, 'monthly_limit', MONTHLY_REQUEST_CAP))
-        if (kind == 'new' and budget['conservationMode'] and budget['newBacklogRequestsAvailableToday'] <= 0
+        if (kind == 'new' and budget['newBacklogRequestsAvailableToday'] <= 0
                 and budget['reservedHeadRequestsToday'] > 0):
             return changed
         params = {'country':'in', 'catalogs':','.join(mapping.values()), 'change_type':kind,
@@ -937,30 +947,34 @@ def sync(db, client, now, recheck_reports=False):
         set_meta(db, 'baseline_started', now)
         started = now
         db.commit()
+    changed += sync_latest_new(db, client, mapping, now)
     # Baseline is intentionally a small discovery sample. Import one complete page per
-    # supported platform and content type. Never claim this is the full OTT catalog.
+    # supported platform and content type, only after the due head. Retain its
+    # task list while fresh work is pending or quota conservation is active.
+    # Never claim this is the full OTT catalog.
     baseline_done = get_meta(db, 'baseline_done', [])
-    for platform, service_id in mapping.items():
-        for kind in ('movie', 'series'):
-            task = service_id + ':' + kind
-            if task in baseline_done:
-                continue
-            page = client.get('/shows/search/filters', {'country': 'in', 'catalogs': service_id,
-                              'show_type': kind, 'series_granularity': 'show', 'order_by': 'popularity_1month'})
-            if not isinstance(page, dict) or not isinstance(page.get('shows'), list):
-                raise SyncError('Invalid baseline page')
-            for show in page['shows']:
-                normalize(show, mapping, now)
-            # Validate the whole page before writing any records.
-            for show in page['shows']:
-                changed += save_show(db, show, mapping, now)
-            baseline_done.append(task)
-            set_meta(db, 'baseline_done', baseline_done)
-            db.commit()
-    if not get_meta(db, 'baseline_complete'):
+    baseline_allowed = not conserving() and not request_budget(db, now, getattr(client, 'monthly_limit', MONTHLY_REQUEST_CAP))['newFeedBacklog']
+    if baseline_allowed:
+        for platform, service_id in mapping.items():
+            for kind in ('movie', 'series'):
+                task = service_id + ':' + kind
+                if task in baseline_done:
+                    continue
+                page = client.get('/shows/search/filters', {'country': 'in', 'catalogs': service_id,
+                                  'show_type': kind, 'series_granularity': 'show', 'order_by': 'popularity_1month'})
+                if not isinstance(page, dict) or not isinstance(page.get('shows'), list):
+                    raise SyncError('Invalid baseline page')
+                for show in page['shows']:
+                    normalize(show, mapping, now)
+                # Validate the whole page before writing any records.
+                for show in page['shows']:
+                    changed += save_show(db, show, mapping, now)
+                baseline_done.append(task)
+                set_meta(db, 'baseline_done', baseline_done)
+                db.commit()
+    if not get_meta(db, 'baseline_complete') and all(service+':'+kind in baseline_done for service in mapping.values() for kind in ('movie', 'series')):
         set_meta(db, 'baseline_complete', now)
         db.commit()
-    changed += sync_latest_new(db, client, mapping, now)
     changed += sync_recent_new(db, client, now)
     # Large change feeds resume from committed pages under the same request caps.
     # New releases must never wait behind an arbitrarily large maintenance feed.

@@ -659,15 +659,91 @@ function emptyState() {
   return node;
 }
 function normalizeSearch(value) {
-  return value.normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase().trim();
+  return String(value).normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu,' ').trim();
+}
+const titleSearchCache=new WeakMap();
+function titleSearchData(item) {
+  const previous=titleSearchCache.get(item);
+  if(previous?.source===item.title)return previous;
+  const text=normalizeSearch(item.title);
+  const data={source:item.title,text,words:text.split(' ').filter(Boolean)};
+  titleSearchCache.set(item,data);return data;
+}
+function compoundTitleWord(token,words) {
+  if(token.length<8 || token.length>32 || !/^[a-z]+$/.test(token))return false;
+  const parts=[...new Set(words.filter(word=>word.length>=3 && /^[a-z]+$/.test(word)))];
+  const visited=new Set();
+  function split(offset,count) {
+    if(offset===token.length)return count>=2;
+    if(count===4 || visited.has(offset+':'+count))return false;
+    visited.add(offset+':'+count);
+    return parts.some(part=>token.startsWith(part,offset) && split(offset+part.length,count+1));
+  }
+  return split(0,0);
+}
+function literalTitleWord(token,words) {
+  return words.some(word=>/^\p{N}+$/u.test(token)?word===token:word.includes(token)) || compoundTitleWord(token,words);
+}
+// Banded optimal-string-alignment distance includes adjacent transpositions.
+// Short/numeric words never reach this function; each row stops at its bound.
+function boundedTitleDistance(left,right,limit) {
+  if(Math.abs(left.length-right.length)>limit)return limit+1;
+  let before=null,previous=Array.from({length:right.length+1},(_,index)=>index);
+  for(let i=1;i<=left.length;i++){
+    const current=Array(right.length+1).fill(limit+1);current[0]=i;
+    let minimum=current[0];
+    for(let j=Math.max(1,i-limit);j<=Math.min(right.length,i+limit);j++){
+      current[j]=Math.min(previous[j]+1,current[j-1]+1,previous[j-1]+(left[i-1]===right[j-1]?0:1));
+      if(before && j>1 && left[i-1]===right[j-2] && left[i-2]===right[j-1])current[j]=Math.min(current[j],before[j-2]+1);
+      minimum=Math.min(minimum,current[j]);
+    }
+    if(minimum>limit)return limit+1;
+    before=previous;previous=current;
+  }
+  return previous[right.length];
+}
+function compareTitleMatches(a,b) {
+  return a.rank-b.rank || a.distance-b.distance || (b.item.year||0)-(a.item.year||0)
+    || a.item.title.localeCompare(b.item.title) || String(a.item.id).localeCompare(String(b.item.id));
+}
+function findTitleMatches(query,items) {
+  const raw=String(query),q=normalizeSearch(raw);
+  if(!q)return {matches:raw.trim()?[]:items.map(item=>({item,rank:0,distance:0})),similar:false};
+  const tokens=q.split(' '),bounded=q.length<=128 && tokens.length<=8;
+  const candidates=items.map(item=>({item,data:titleSearchData(item)}));
+  const normal=[];
+  for(const {item,data} of candidates){
+    const rank=data.text===q?0:data.text.startsWith(q)?1:data.text.includes(q)?2:
+      bounded && tokens.every(token=>literalTitleWord(token,data.words))?3:null;
+    if(rank!==null)normal.push({item,rank,distance:0});
+  }
+  if(normal.length)return {matches:normal.sort(compareTitleMatches),similar:false};
+  if(!bounded || !tokens.some(token=>/^[a-z]{5,32}$/.test(token)))return {matches:[],similar:false};
+  const fuzzy=[];
+  for(const {item,data} of candidates){
+    let distance=0;
+    for(const token of tokens){
+      if(literalTitleWord(token,data.words))continue;
+      if(!/^[a-z]{5,32}$/.test(token)){distance=3;break;}
+      const limit=Math.min(token.length>=7?2:1,2-distance);
+      let best=limit+1;
+      for(const word of data.words){
+        if(!/^[a-z]{1,34}$/.test(word) || Math.abs(token.length-word.length)>limit)continue;
+        best=Math.min(best,boundedTitleDistance(token,word,limit));
+        if(best===1)break;
+      }
+      if(best>limit){distance=3;break;}
+      distance+=best;if(distance>2)break;
+    }
+    if(distance<=2)fuzzy.push({item,rank:4,distance});
+  }
+  return {matches:fuzzy.sort(compareTitleMatches),similar:fuzzy.length>0};
 }
 function suggestTitles(query, items, limit=6) {
   const q=normalizeSearch(query);
   if(q.length<2)return [];
-  return items.filter(t=>normalizeSearch(t.title).includes(q)).sort((a,b)=>{
-    const rank=t=>normalizeSearch(t.title)===q?0:normalizeSearch(t.title).startsWith(q)?1:2;
-    return rank(a)-rank(b)||(b.year||0)-(a.year||0)||a.title.localeCompare(b.title)||String(a.id).localeCompare(String(b.id));
-  }).slice(0,limit);
+  return findTitleMatches(q,items).matches.slice(0,limit).map(match=>match.item);
 }
 function closeSuggestions() {
   suggestions=[];activeSuggestion=-1;$('#search-suggestions').hidden=true;
@@ -686,18 +762,20 @@ function chooseSuggestion(title) {
 }
 function renderSuggestions() {
   const eligible=titles.filter(t=>matchingGenres(t)&&matchingOffers(t,false).length&&!dismissed.has(t.id)&&(contentType==='all'||t.type===contentType));
-  suggestions=suggestTitles($('#search').value,eligible);activeSuggestion=-1;
+  const q=normalizeSearch($('#search').value);
+  const search=q.length<2?{matches:[],similar:false}:findTitleMatches(q,eligible);
+  suggestions=search.matches.slice(0,6).map(match=>match.item);activeSuggestion=-1;
   const list=$('#search-suggestions');list.replaceChildren();
   if(!suggestions.length){closeSuggestions();return;}
   suggestions.forEach((title,i)=>{
     const option=element('div',undefined,'search-option');option.id='search-option-'+i;
     option.setAttribute('role','option');option.setAttribute('aria-selected','false');
-    option.append(element('span',title.title,'suggestion-title'),element('span',`${title.year||'Year unverified'} · ${title.type}`,'suggestion-meta'));
+    option.append(element('span',title.title,'suggestion-title'),element('span',`${search.similar?'Similar spelling · ':''}${title.year||'Year unverified'} · ${title.type}`,'suggestion-meta'));
     option.onpointerdown=event=>event.preventDefault();
     option.onclick=()=>chooseSuggestion(title);list.append(option);
   });
   list.hidden=false;$('#search').setAttribute('aria-expanded','true');$('#search').removeAttribute('aria-activedescendant');
-  $('#suggestion-status').textContent=`${suggestions.length} title suggestion${suggestions.length===1?'':'s'}. Use up and down arrows, then Enter to select.`;
+  $('#suggestion-status').textContent=`${suggestions.length} ${search.similar?'similar ':''}title suggestion${suggestions.length===1?'':'s'}. Use up and down arrows, then Enter to select.`;
 }
 function searchInput(event) {
   if(event?.isComposing)return;
@@ -716,15 +794,19 @@ function searchKeydown(event) {
     else{closeSuggestions();$('#search').blur();$('#heading').focus();}
   }
 }
-function filteredTitles(forView=view) {
-  const query = normalizeSearch($('#search').value);
-  return titles.filter(title => matchingGenres(title) && matchingOffers(title,forView==='weekly').length
-    && (query&&selectedSearchId!==null?title.id===selectedSearchId:normalizeSearch(title.title).includes(query))
+function filteredTitleSearch(forView=view) {
+  const query = $('#search').value;
+  const eligible=titles.filter(title => matchingGenres(title) && matchingOffers(title,forView==='weekly').length
     && (forView === 'watchlist' || !dismissed.has(title.id))
     && (contentType === 'all' || title.type === contentType)
     && (forView !== 'watchlist' || saved.has(title.id))
     && (forView !== 'weekly' || (weeklyTitle(title) && weeklyKindMatches(title)))
     && (forView !== 'leaving' || earliestExpiry(title)!==null));
+  if(query.trim() && selectedSearchId!==null)return {matches:eligible.filter(title=>title.id===selectedSearchId).map(item=>({item,rank:0,distance:0})),similar:false};
+  return findTitleMatches(query,eligible);
+}
+function filteredTitles(forView=view) {
+  return filteredTitleSearch(forView).matches.map(match=>match.item);
 }
 function weeklyGroupsContent(found) {
   const groups=weeklyDateGroups(found);
@@ -789,10 +871,13 @@ function pickRandomTitle() {
 }
 function render(actionMessage = '', {announce = true} = {}) {
   activeFilterChips();syncQuickFilters();
-  const found=filteredTitles();
+  const search=filteredTitleSearch();
+  const found=search.matches.map(match=>match.item);
+  const query=normalizeSearch($('#search').value);
+  const relevance=new Map(search.matches.map(match=>[match.item,match]));
   found.sort((a,b) => view === 'weekly' ? (weeklyAdditionTime(b)||0)-(weeklyAdditionTime(a)||0)||a.title.localeCompare(b.title)
     : view==='leaving'?earliestExpiry(a)-earliestExpiry(b)||a.title.localeCompare(b.title)
-    : (b.year || 0) - (a.year || 0) || a.title.localeCompare(b.title));
+    : query?compareTitleMatches(relevance.get(a),relevance.get(b)):(b.year || 0) - (a.year || 0) || a.title.localeCompare(b.title));
   $('#count').textContent = saved.size;
   $('#restore-hidden').hidden = dismissed.size === 0;
   $('#restore-hidden').textContent = `Restore hidden titles (${dismissed.size})`;
@@ -802,11 +887,12 @@ function render(actionMessage = '', {announce = true} = {}) {
   if($('#pick-one')){const pending=$('#catalog-section')?.dataset.ready==='false';$('#pick-one').disabled=pending||!found.length;$('#pick-one').setAttribute('aria-label',pending?'Pick one for me':'Pick one for me. Random choice from '+found.length+' matching titles');}
   $('#weekly-kind').hidden = view !== 'weekly';
   $('#heading').textContent = {discover:'Discover',weekly:'Added this week',watchlist:'Watchlist',leaving:'Leaving soon'}[view];
-  $('#description').hidden=Boolean(liveCatalog)&&!['weekly','leaving'].includes(view);
+  $('#description').hidden=Boolean(liveCatalog)&&!['weekly','leaving'].includes(view)&&!search.similar;
   $('#description').textContent = view === 'weekly' ? liveCatalog ? 'Platform additions · Premiere dates unverified.' : 'Illustrative weekly picks from the sample catalog.'
     : view === 'leaving' ? liveCatalog?'Provider-reported offer end dates in the next 30 days. Confirm on the platform.':'Sample preview · Departure dates are unavailable.'
     : view === 'watchlist' ? 'Your saved titles.'
       : liveCatalog ? 'Movies and series matching your filters.' : 'Explore the sample catalog while live data is unavailable.';
+  if(search.similar)$('#description').textContent='Similar title matches for “'+$('#search').value.trim()+'”. Check the title before choosing.';
   $('#result-count').textContent = `${found.length} ${found.length === 1 ? 'title' : 'titles'}`;
   const weekly=view==='weekly'?weeklyGroupsContent(found):null;
   const content=weekly?weekly.content:[];
@@ -817,7 +903,7 @@ function render(actionMessage = '', {announce = true} = {}) {
   updateDateToggle();
   $('#load-more').hidden = view==='weekly'||found.length <= visibleLimit;
   $('#load-more').textContent = `Show ${Math.min(PAGE_SIZE, Math.max(0,found.length-visibleLimit))} more titles`;
-  const resultMessage=weekly?weekly.description():`${{discover:'Discover',watchlist:'Watchlist',leaving:'Leaving soon'}[view]}: ${found.length} ${found.length===1?'title matches':'titles match'}. ${Math.min(visibleLimit,found.length)} shown.${audioDescriptionOnly?' Only provider-reported description languages matching Watch in are included; India playback is unverified.':''}`;
+  const resultMessage=(search.similar?'Similar title matches. ':'')+(weekly?weekly.description():`${{discover:'Discover',watchlist:'Watchlist',leaving:'Leaving soon'}[view]}: ${found.length} ${found.length===1?'title matches':'titles match'}. ${Math.min(visibleLimit,found.length)} shown.${audioDescriptionOnly?' Only provider-reported description languages matching Watch in are included; India playback is unverified.':''}`);
   if(actionMessage) announceResults(actionMessage, true, resultMessage);
   else if(announce) announceResults(resultMessage);
 }
