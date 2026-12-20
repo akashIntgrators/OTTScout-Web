@@ -16,12 +16,13 @@ class Node {
   removeAttribute(name) { delete this.attributes[name]; }
   contains(node) { return node === this || this.children.some(child => child.contains(node)); }
   querySelectorAll(selector) {
-    return this.children.flatMap(child => [child, ...child.querySelectorAll(selector)]).filter(child => selector === '*' || (selector.startsWith('.') ? (child.className || '').split(' ').includes(selector.slice(1)) : child.tagName === selector.toUpperCase()));
+    return this.children.flatMap(child => [child, ...child.querySelectorAll(selector)]).filter(child => selector === '*' || (selector === '[role="option"]' ? child.attributes.role === 'option' : selector.startsWith('.') ? (child.className || '').split(' ').includes(selector.slice(1)) : child.tagName === selector.toUpperCase()));
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   addEventListener(type, listener) { (this.listeners[type] ||= []).push(listener); }
   fire(type, target = this, extra = {}) { (this.listeners[type] || []).forEach(listener => listener({ target, ...extra })); }
   blur() { if (this.owner.activeElement === this) this.owner.activeElement = this.owner.body; }
+  scrollIntoView() {}
   focus() {
     for (let node = this; node; node = node.parent) {
       assert.ok(!node.hidden, 'Focus moved into a hidden element');
@@ -788,3 +789,40 @@ assert.equal(viewButtons[3].attributes['aria-pressed'],'true');
 assert.equal(viewButtons[1].attributes['aria-pressed'],'false');
 assert.equal(viewButtons[3].attributes['aria-current'],undefined);
 console.log('View buttons announce pressed state and accurate counts, including while loading.');
+
+// A similar-spelling choice uses the same eligible title identity as results,
+// and retains the combobox's existing keyboard and live-region semantics.
+run(`
+titles=[{...cardFixture,id:'motn:26708050',title:'Prahaar: The Untold Story of Ujjwal Nikam',year:2026,
+  offers:[{platform:'Netflix',audio:['Hindi'],subtitles:[],type:'subscription'}]}];
+view='weekly';selectedSearchId=null;dismissed.clear();saved.clear();
+selectedPlatforms.clear();selectedPlatforms.add('Netflix');selectedLanguages.clear();selectedLanguages.add('Hindi');
+selectedGenres=null;selectedOriginals=null;contentType='all';originalOnly=false;subscriptionOnly=false;audioDescriptionOnly=false;
+$('#search').value='Parahar';searchInput();
+`);
+assert.equal(run('view'),'discover','Typing a title should search the whole eligible catalogue');
+assert.equal(catalog.children[0].dataset.titleId,'motn:26708050');
+assert.equal(ids.get('#description').hidden,false);
+assert.match(ids.get('#description').textContent,/Similar title matches for “Parahar”/);
+assert.match(run('lastAnnouncement'),/^Similar title matches\. Discover: 1 title matches/);
+assert.equal(search.attributes['aria-expanded'],'true');
+assert.match(ids.get('#suggestion-status').textContent,/^1 similar title suggestion\./);
+assert.match(suggestions.children[0].querySelector('.suggestion-meta').textContent,/^Similar spelling/);
+const searchOption=suggestions.children[0];ids.set('#search-option-0',searchOption);
+context.searchArrow={key:'ArrowDown',preventDefault(){this.prevented=true;}};
+run('searchKeydown(searchArrow)');
+assert.equal(context.searchArrow.prevented,true);
+assert.equal(search.attributes['aria-activedescendant'],'search-option-0');
+assert.equal(searchOption.attributes['aria-selected'],'true');
+context.searchEnter={key:'Enter',preventDefault(){this.prevented=true;}};
+run('searchKeydown(searchEnter)');
+assert.equal(run('selectedSearchId'),'motn:26708050');
+assert.equal(search.value,'Prahaar: The Untold Story of Ujjwal Nikam');
+assert.equal(search.attributes['aria-expanded'],'false');
+assert.equal(search.attributes['aria-activedescendant'],undefined);
+assert.equal(document.activeElement,heading);
+assert.equal(ids.get('#description').hidden,true,'An exact selected suggestion needs no similar-spelling warning');
+run("$('#search').value='???';selectedSearchId=null;render();renderSuggestions()");
+assert.equal(run('filteredTitles().length'),0,'Punctuation-only typing must not silently reset to all titles');
+assert.equal(search.attributes['aria-expanded'],'false');
+console.log('Similar title results and suggestions preserve exact identities, keyboard selection and accessible feedback.');

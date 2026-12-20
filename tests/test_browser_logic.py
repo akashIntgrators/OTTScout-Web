@@ -3,6 +3,9 @@ from pathlib import Path
 import unittest
 
 class BrowserFilterTests(unittest.TestCase):
+    def test_title_spelling_search(self):
+        subprocess.run(['node', '--test', 'tests/title_search.cjs'], cwd=Path(__file__).resolve().parents[1], check=True)
+
     def test_public_catalogue_refresh(self):
         subprocess.run(['node', '--test', 'tests/public_refresh.cjs', 'tests/catalogue_refresh.cjs'], cwd=Path(__file__).resolve().parents[1], check=True)
 
