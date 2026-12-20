@@ -83,10 +83,13 @@ class RecentNewTests(unittest.TestCase):
         unordered['changes'].append({'showId':'second', 'service':{'id':'netflix'}, 'timestamp':NOW-120})
         invalid.append(unordered)
         for index, value in enumerate(invalid):
-            with self.subTest(case=index), patch.object(sync.time, 'time', return_value=NOW), \
+            # Independent days keep malformed-page validation separate from the
+            # shared daily cap and preserve all charged attempts in the ledger.
+            at = NOW + (index+1)*sync.DAY
+            with self.subTest(case=index), patch.object(sync.time, 'time', return_value=at), \
                     patch.object(sync, 'urlopen', return_value=Response(value)):
                 with self.assertRaises(sync.SyncError):
-                    sync.sync_recent_new(self.db, sync.Client(self.db, 'fixture-not-a-key'), NOW)
+                    sync.sync_recent_new(self.db, sync.Client(self.db, 'fixture-not-a-key'), at)
                 self.assertEqual(sync.get_meta(self.db, sync.RECENT_NEW_SCAN_KEY), before)
                 self.assertEqual(sync.new_publication(self.db), publication)
                 self.assertEqual(self.db.execute('SELECT count(*) FROM titles').fetchone()[0], 1)
