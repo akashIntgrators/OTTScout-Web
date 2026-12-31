@@ -1,5 +1,7 @@
 # OTTScout
 
+**Project shelved on 31 December 2026.** Website hosting and scheduled catalogue updates are paused. Code and recovery backups are preserved. See the [pause and recovery notes](docs/shelved.md).
+
 India-first movie and series discovery, hosted on GitHub Pages at https://ottscout.techiwithhelmet.com/. Browse platform additions, search the imported catalogue, filter by platform/audio/original language/genre, and save titles. Guest saves stay in the browser; optional accounts sync saved title IDs across devices. Advertisement placements remain reserved space.
 
 The approved mint double-ring identity is shared across website headers, browser and home-screen icons, link previews and the native prototypes. See [brand assets and regeneration](docs/branding.md).
