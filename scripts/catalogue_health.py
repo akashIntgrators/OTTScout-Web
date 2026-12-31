@@ -18,6 +18,10 @@ DEFAULT_THRESHOLDS = {'warningHours': 12, 'criticalHours': 24, 'budgetLow': 20}
 LEVELS = {'normal': 0, 'warning': 1, 'critical': 2}
 SOURCE_ID = re.compile(r'[a-z0-9][a-z0-9_.-]{0,79}')
 TITLE_ID = re.compile(r'motn:[A-Za-z0-9-]{1,95}')
+# Installed phone/TV clients reject a larger response before parsing. Measure
+# the losslessly compact public representation, in JavaScript UTF-16 units.
+LEGACY_CATALOGUE_CHAR_LIMIT = 20_000_000
+CATALOGUE_SIZE_WARNING_RATIO = 0.9
 
 
 def timestamp(value):
@@ -291,6 +295,22 @@ def evaluate_health(report=None, catalogue=None, discovery=None, workflow_runs=N
     if not valid_catalogue:
         add('published_snapshot_unknown', 'critical', 'The published catalogue could not be checked.')
     catalogue = catalogue if valid_catalogue else {}
+    payload = None
+    if valid_catalogue:
+        try:
+            encoded = json.dumps(catalogue, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            characters = len(encoded.encode('utf-16-le')) // 2
+            payload = {'compactCharacters': characters, 'compactBytes': len(encoded.encode('utf-8')),
+                       'legacyCharacterLimit': LEGACY_CATALOGUE_CHAR_LIMIT,
+                       'remainingCharacters': LEGACY_CATALOGUE_CHAR_LIMIT - characters}
+            if characters > LEGACY_CATALOGUE_CHAR_LIMIT:
+                add('client_catalogue_size_exceeded', 'critical',
+                    'The catalogue exceeds the download limit of installed phone and TV clients.', **payload)
+            elif characters >= int(LEGACY_CATALOGUE_CHAR_LIMIT * CATALOGUE_SIZE_WARNING_RATIO):
+                add('client_catalogue_size_near_limit', 'warning',
+                    'The catalogue is approaching the download limit of installed phone and TV clients.', **payload)
+        except (TypeError, ValueError, UnicodeError, OverflowError):
+            add('client_catalogue_size_unknown', 'critical', 'The catalogue download size could not be checked.')
     basis = report if isinstance(report.get('streamingFreshness'), dict) else catalogue
     freshness = basis.get('streamingFreshness', {})
     freshness = freshness if isinstance(freshness, dict) else {}
@@ -675,7 +695,8 @@ def evaluate_health(report=None, catalogue=None, discovery=None, workflow_runs=N
                                     'sourceFlagConflicts': flag_conflicts_total,
                                     'requiredSources': sorted(set(required_sources)),
                                     'expectedVerifiedRecent': expected_evidence},
-              'publication': {'catalogueAvailable': valid_catalogue, 'expectedVerifiedRecent': len(expected), 'missingExpected': missing[:50]},
+              'publication': {'catalogueAvailable': valid_catalogue, 'expectedVerifiedRecent': len(expected), 'missingExpected': missing[:50],
+                              'clientPayload': payload},
               'coverage': {'partial': True, 'covered': covered, 'unsupported': unsupported,
                            'backfillComplete': backfill.get('complete') is True,
                            'completedTasks': count(backfill.get('completedTasks')), 'totalTasks': count(backfill.get('totalTasks'))}}
