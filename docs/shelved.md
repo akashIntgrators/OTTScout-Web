@@ -2,7 +2,8 @@
 
 OTTScout was paused at the owner's request on **31 December 2026**. No ongoing
 catalogue collection, freshness monitoring, website publication or feature work
-is intended. The project has not been deleted.
+is intended. The project has not been deleted. Both GitHub repositories are archived and
+read-only; unarchive them before attempting any future source or workflow change.
 
 ## Source checkpoints
 
@@ -61,7 +62,8 @@ temporary caches and workflow artifacts are not the durable recovery copy.
 
 ## Restart checklist
 
-1. Review the current provider permissions, free-plan limits and account access
+1. Unarchive the repositories in GitHub Settings. Review the current provider
+   permissions, free-plan limits and account access
    before resuming. Keep the existing 400-request monthly and 12-request run
    caps unless the owner explicitly authorizes a different plan.
 2. Restore the preserved `.state` and `.health-monitor` directories. Check the
