@@ -1,0 +1,95 @@
+name: Preserve shelved OTTScout state
+
+# One-shot preservation only. Keep disabled after the verified local download.
+on:
+  workflow_dispatch:
+    inputs:
+      collector_cache:
+        description: Exact existing collector cache key
+        required: true
+        type: string
+      monitor_cache:
+        description: Exact existing monitor cache key
+        required: true
+        type: string
+      recipient_certificate:
+        description: Public PEM certificate; never a private key
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  preserve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Restore exact existing collector state without changing it
+        id: collector
+        uses: actions/cache/restore@v4
+        with:
+          path: .state
+          key: ${{ inputs.collector_cache }}
+          fail-on-cache-miss: true
+      - name: Restore exact existing monitor state without changing it
+        id: monitor
+        uses: actions/cache/restore@v4
+        with:
+          path: .health-monitor
+          key: ${{ inputs.monitor_cache }}
+          fail-on-cache-miss: true
+      - name: Require both exact cache hits
+        env:
+          COLLECTOR_HIT: ${{ steps.collector.outputs.cache-hit }}
+          MONITOR_HIT: ${{ steps.monitor.outputs.cache-hit }}
+        run: |
+          test "$COLLECTOR_HIT" = true
+          test "$MONITOR_HIT" = true
+      - name: Validate paths and write file hashes without logging contents
+        shell: python
+        env:
+          COLLECTOR_CACHE: ${{ inputs.collector_cache }}
+          MONITOR_CACHE: ${{ inputs.monitor_cache }}
+        run: |
+          import hashlib, json, os, stat
+          from pathlib import Path
+          files = []
+          for name in ('.state', '.health-monitor'):
+              root = Path(name)
+              if not root.is_dir() or root.is_symlink():
+                  raise SystemExit('Missing or unsafe backup root')
+              for path in sorted(root.rglob('*')):
+                  mode = path.lstat().st_mode
+                  if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                      raise SystemExit('Backup contains a link or special file')
+                  if stat.S_ISREG(mode):
+                      raw = path.read_bytes()
+                      files.append({'path': str(path), 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()})
+          if not files:
+              raise SystemExit('Empty state is not a backup')
+          Path('state-manifest.json').write_text(json.dumps({'collectorCache': os.environ['COLLECTOR_CACHE'], 'monitorCache': os.environ['MONITOR_CACHE'], 'files': files}, indent=2) + '\n')
+          print('Validated state files; contents are not printed.')
+      - name: Encrypt state for the local recovery key
+        env:
+          RECIPIENT_CERTIFICATE: ${{ inputs.recipient_certificate }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$RECIPIENT_CERTIFICATE" > "$RUNNER_TEMP/recipient.pem"
+          openssl x509 -in "$RUNNER_TEMP/recipient.pem" -noout
+          tar -czf "$RUNNER_TEMP/ottscout-state.tar.gz" .state .health-monitor state-manifest.json
+          openssl cms -encrypt -binary -aes-256-cbc -outform DER \
+            -in "$RUNNER_TEMP/ottscout-state.tar.gz" \
+            -out "$RUNNER_TEMP/ottscout-state.tar.gz.cms" "$RUNNER_TEMP/recipient.pem"
+          sha256sum "$RUNNER_TEMP/ottscout-state.tar.gz.cms"
+      - name: Upload ciphertext only
+        uses: actions/upload-artifact@v4
+        with:
+          name: ottscout-encrypted-state-${{ github.run_id }}
+          path: ${{ runner.temp }}/ottscout-state.tar.gz.cms
+          if-no-files-found: error
+          retention-days: 30
+
